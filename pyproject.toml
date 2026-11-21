@@ -10,11 +10,16 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
-dependencies = ["spyder>=6.2.0a4"]
+dependencies = ["binaryornot", "spyder>=6.2.0a4"]
 
 [project.optional-dependencies]
 dev = ["black", "isort"]
 terminal = ["spyder-terminal>=1.4.0.dev0"]
+
+[project.entry-points."spyder.plugins"]
+gitlens = "spyder_gitlens.plugin:SourceControl"
+gitlens_graph = "spyder_gitlens.graph:Graph"
+gitlens_diff = "spyder_gitlens.diff:SourceDiff"
 
 [tool.black]
 target-version = ["py313"]
