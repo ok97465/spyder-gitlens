@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 # Third party imports
 import qtawesome as qta
+from qtpy import QT6
 from qtpy.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, Signal
 from qtpy.QtGui import QColor, QFont, QKeySequence
 from qtpy.QtWidgets import (
@@ -115,8 +116,7 @@ class SourceControlWidget(PluginMainWidget):
     sig_refresh = Signal()
     sig_open_terminal = Signal()
     sig_show_layout = Signal()
-    sig_change_selected = Signal(object)
-    sig_change_reopened = Signal(object)
+    sig_change_selected = Signal(object, bool)
     sig_stage = Signal(object)
     sig_stage_all = Signal()
     sig_unstage = Signal(object)
@@ -132,7 +132,7 @@ class SourceControlWidget(PluginMainWidget):
         self._terminal_available = False
         self._has_staged_changes = False
         self._row_actions: list[QToolButton] = []
-        self._selected_on_press: tuple[ChangeGroup, Change] | None = None
+        self._pressed_item: QTreeWidgetItem | None = None
 
         self.repository_label = QLabel(_("No Git repository open"), self)
         self.repository_label.setTextFormat(Qt.PlainText)
@@ -332,7 +332,7 @@ class SourceControlWidget(PluginMainWidget):
             pending_expanded = pending.isExpanded()
 
         self._has_staged_changes = bool(status and status.staged)
-        self._selected_on_press = None
+        self._pressed_item = None
         with QSignalBlocker(self.changes):
             self._row_actions.clear()
             self.changes.clear()
@@ -388,10 +388,21 @@ class SourceControlWidget(PluginMainWidget):
 
     def clear_selection(self) -> None:
         """Clear file selection without requesting a new diff."""
-        self._selected_on_press = None
+        self._pressed_item = None
         with QSignalBlocker(self.changes):
             self.changes.setCurrentItem(None)
             self.changes.clearSelection()
+
+    def select_change(self, selection: tuple[ChangeGroup, Change]) -> None:
+        """Select a file whose comparison is already open."""
+        for index in range(self.changes.topLevelItemCount()):
+            group = self.changes.topLevelItem(index)
+            for child in range(group.childCount()):
+                item = group.child(child)
+                if item.data(0, Qt.UserRole) == selection:
+                    with QSignalBlocker(self.changes):
+                        self.changes.setCurrentItem(item)
+                    return
 
     def _add_group(
         self,
@@ -503,32 +514,31 @@ class SourceControlWidget(PluginMainWidget):
             self._row_actions.append(button)
         self.changes.setItemWidget(item, 2, controls)
 
-    def _selected_change(self) -> tuple[ChangeGroup, Change] | None:
-        selected = self.changes.selectedItems()
-        return selected[0].data(0, Qt.UserRole) if selected else None
-
     def _on_selection_changed(self) -> None:
-        self.sig_change_selected.emit(self._selected_change())
+        selected = self.changes.selectedItems()
+        item = selected[0] if selected else None
+        focus_diff = item is not None and item is self._pressed_item
+        self._pressed_item = None
+        selection = item.data(0, Qt.UserRole) if item is not None else None
+        self.sig_change_selected.emit(selection, focus_diff)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        """Remember the selected row before Qt processes a mouse click."""
+        """Identify mouse selections and clicks on an already selected row."""
         if (
             watched is self.changes.viewport()
             and event.type() == QEvent.MouseButtonPress
         ):
-            self._selected_on_press = None
+            self._pressed_item = None
             if event.button() == Qt.LeftButton:
-                item = self.changes.itemAt(event.position().toPoint())
-                if item is not None and item.isSelected():
-                    self._selected_on_press = item.data(0, Qt.UserRole)
+                position = event.position().toPoint() if QT6 else event.pos()
+                self._pressed_item = self.changes.itemAt(position)
         return super().eventFilter(watched, event)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
-        selection = item.data(0, Qt.UserRole)
-        was_selected = self._selected_on_press
-        self._selected_on_press = None
-        if selection is not None and selection == was_selected:
-            self.sig_change_reopened.emit(selection)
+        repeated_click = item is self._pressed_item and item.isSelected()
+        self._pressed_item = None
+        if repeated_click:
+            self.sig_change_selected.emit(item.data(0, Qt.UserRole), True)
 
     def _commit(self) -> None:
         if self.commit_button.isEnabled():
