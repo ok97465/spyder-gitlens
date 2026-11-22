@@ -5,14 +5,19 @@ from __future__ import annotations
 # Standard library imports
 from collections.abc import Sequence
 from html import escape
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 # Third party imports
 from qtpy.QtCore import QPoint, QRect, Qt, Signal
 from qtpy.QtGui import (
     QColor,
+    QFont,
     QImage,
+    QKeySequence,
     QPainter,
+    QPalette,
+    QShortcut,
     QTextBlockFormat,
     QTextCursor,
     QTextFormat,
@@ -21,6 +26,7 @@ from qtpy.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QStackedWidget,
     QTextEdit,
@@ -33,6 +39,10 @@ from spyder.api.translations import _
 from spyder.api.widgets.main_widget import PluginMainWidget
 from spyder.utils.palette import SpyderPalette
 
+# Local imports
+from spyder_gitlens.diff_colors import contrast_ratio, readable_foreground
+from spyder_gitlens.diff_highlight import DiffHighlight
+
 if TYPE_CHECKING:
     # Standard library imports
     from collections.abc import Iterator
@@ -42,6 +52,7 @@ if TYPE_CHECKING:
     from spyder.api.plugins import SpyderPluginV2
 
     # Local imports
+    from spyder_gitlens.diff_highlight import ColorScheme
     from spyder_gitlens.git import Change, DiffComparison
 
 
@@ -66,6 +77,10 @@ ACTION_BUTTON_STYLE = f"""
 """
 
 CONFLICT_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+_CHANGE_MARKS = {
+    "addition": ("+", "SUCCESS"),
+    "deletion": ("−", "ERROR"),
+}
 _CHANGE_STATUS_LABELS = {
     "A": _("Added"),
     "C": _("Copied"),
@@ -105,62 +120,121 @@ def change_status_label(code: str) -> str:
 
 
 class _DiffLineNumbers(QWidget):
-    """Paint file line numbers beside the selectable editor text."""
+    """Paint file line numbers and noninteractive change markers."""
 
     def __init__(self, editor: _DiffEditor) -> None:
         super().__init__(editor)
         self.editor = editor
+        self.background = QColor()
+        self.number_color = QColor()
+        self.mark_color = QColor()
+        self.active_number_color = QColor()
+
+    def set_colors(self, background: QColor, accents: Sequence[str]) -> None:
+        self.background = background
+        self.number_color = readable_foreground(
+            QColor(
+                getattr(
+                    SpyderPalette,
+                    "COLOR_EDITOR_LINE_NUMBER",
+                    SpyderPalette.COLOR_TEXT_3,
+                )
+            ),
+            background,
+        )
+        self.active_number_color = readable_foreground(
+            self.editor.palette().color(QPalette.Text), background
+        )
+        if accents:
+            accent = max(
+                map(QColor, accents),
+                key=lambda color: contrast_ratio(color, background),
+            )
+            self.mark_color = readable_foreground(accent, background)
+        self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
-        painter.setFont(self.editor.font())
-        painter.setPen(QColor(SpyderPalette.COLOR_TEXT_3))
+        if self.background.isValid():
+            painter.fillRect(event.rect(), self.background)
+        font = self.editor.font()
+        bold_font = QFont(font)
+        bold_font.setBold(True)
+        active = self.editor.active_row()
         for row, top, height in self.editor.visible_lines():
-            if row < len(self.editor.line_numbers):
-                number = self.editor.line_numbers[row]
-                if number is not None:
-                    painter.drawText(
-                        0,
-                        top,
-                        self.width() - 4,
-                        height,
-                        Qt.AlignRight | Qt.AlignVCenter,
-                        str(number),
-                    )
+            number = self.editor.line_number(row)
+            if number is None:
+                continue
+            if row in self.editor.changed_rows:
+                painter.setFont(bold_font)
+                painter.setPen(self.mark_color)
+                painter.drawText(
+                    0,
+                    top,
+                    self.editor.marker_width,
+                    height,
+                    Qt.AlignCenter,
+                    self.editor.change_marker,
+                )
+            painter.setFont(bold_font if row == active else font)
+            painter.setPen(
+                self.active_number_color if row == active else self.number_color
+            )
+            painter.drawText(
+                0,
+                top,
+                self.width() - 4,
+                height,
+                Qt.AlignRight | Qt.AlignVCenter,
+                str(number),
+            )
 
 
 class _DiffEditor(QTextEdit):
-    """Show read-only file contents with line numbers and optional changed rows."""
+    """Show file contents with line numbers and optional changed rows."""
 
     sig_viewport_changed = Signal()
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.line_numbers: list[int | None] = []
+        self.changed_rows: frozenset[int] = frozenset()
+        self.change_marker = ""
+        self.marker_width = 0
+        self._change_colors: tuple[str, ...] = ()
+        self._highlight: DiffHighlight | None = None
+        self._editing = False
         self._line_height = 0
         self._number_gutter = _DiffLineNumbers(self)
         self.setReadOnly(True)
+        self.setAcceptRichText(False)
         self.setLineWrapMode(QTextEdit.NoWrap)
         self.setFont(SpyderFontsMixin.get_font(SpyderFontType.Monospace))
         # Reserve equal horizontal-scrollbar space when only one side has long lines.
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.verticalScrollBar().valueChanged.connect(self._position_numbers)
+        self.document().blockCountChanged.connect(self._resize_gutter)
+        self.cursorPositionChanged.connect(self._number_gutter.update)
 
     def set_rows(
         self,
         lines: Sequence[str | None],
         numbers: list[int | None],
         changed_lines: Sequence[int] = (),
-        color: str = SpyderPalette.COLOR_TEXT_1,
+        *,
+        change: Literal["addition", "deletion"] | None = None,
+        path: str,
+        scheme: ColorScheme | None,
     ) -> None:
         """Fill the editor while keeping missing lines aligned with the other side."""
+        self.clear_rows()
         self.line_numbers = numbers
-        digits = len(
-            str(max((number for number in numbers if number is not None), default=0))
-        )
-        width = self.fontMetrics().horizontalAdvance("9") * digits + 9
-        self.setViewportMargins(width, 0, 0, 0)
-        self.setExtraSelections([])
+        if change is not None and changed_lines:
+            self.changed_rows = frozenset(changed_lines)
+            self.change_marker, role = _CHANGE_MARKS[change]
+            self._change_colors = tuple(
+                getattr(SpyderPalette, f"COLOR_{role}_{shade}") for shade in range(1, 6)
+            )
         self.setPlainText(
             "\n".join(
                 (line or "")
@@ -181,25 +255,70 @@ class _DiffEditor(QTextEdit):
             self._line_height, getattr(fixed_height, "value", fixed_height)
         )
         cursor.mergeBlockFormat(block_format)
+        self._highlight = DiffHighlight(
+            self,
+            path,
+            scheme,
+            numbers,
+            change_color=self._change_colors[1] if self._change_colors else None,
+        )
+        self._refresh_colors()
+        self._resize_gutter()
 
-        if changed_lines:
-            background = QColor(color)
-            background.setAlpha(80)
+    def set_edit_text(self, text: str, path: str, scheme: ColorScheme | None) -> None:
+        """Load the working file in its own document without alignment rows."""
+        self.clear_rows()
+        self._editing = True
+        self._line_height = self.fontMetrics().lineSpacing()
+        self.setPlainText(text)
+        self._highlight = DiffHighlight(self, path, scheme)
+        self._refresh_colors()
+        self.document().setModified(False)
+        self.setReadOnly(False)
+        self._resize_gutter()
+
+    def set_color_scheme(self, scheme: ColorScheme | None) -> None:
+        if self._highlight is not None:
+            self._highlight.set_color_scheme(scheme)
+            self._refresh_colors()
+
+    def _refresh_colors(self) -> None:
+        highlight = self._highlight
+        if highlight is None:
+            return
+        self._number_gutter.set_colors(highlight.gutter_background, self._change_colors)
+        if self.changed_rows:
             selections = []
-            for row in changed_lines:
+            for row in sorted(self.changed_rows):
                 selection = QTextEdit.ExtraSelection()
                 selection.cursor = QTextCursor(self.document().findBlockByNumber(row))
-                selection.format.setBackground(background)
+                selection.format.setBackground(highlight.changed_background)
                 selection.format.setProperty(QTextFormat.FullWidthSelection, True)
                 selections.append(selection)
             self.setExtraSelections(selections)
-        self._position_numbers()
 
     def clear_rows(self) -> None:
         """Release the previous text, line numbers, and highlighting."""
+        if self._highlight is not None:
+            self._highlight.close()
+            self._highlight = None
+        self._editing = False
+        self.setReadOnly(True)
         self.line_numbers = []
+        self.changed_rows = frozenset()
+        self.change_marker = ""
+        self._change_colors = ()
         self.setExtraSelections([])
         self.clear()
+
+    def line_number(self, row: int) -> int | None:
+        if self._editing:
+            return row + 1
+        return self.line_numbers[row] if row < len(self.line_numbers) else None
+
+    def active_row(self) -> int:
+        """Return the current row in the working file editor."""
+        return self.textCursor().blockNumber() if self._editing else -1
 
     def visible_lines(self) -> Iterator[tuple[int, int, int]]:
         """Yield each visible block's row, top, and height in viewport coordinates."""
@@ -211,8 +330,25 @@ class _DiffEditor(QTextEdit):
             top = rect.top() - scroll
             if top >= self.viewport().height():
                 break
-            yield block.blockNumber(), round(top), self._line_height
+            height = round(rect.height()) if self._editing else self._line_height
+            yield block.blockNumber(), round(top), height
             block = block.next()
+
+    def _resize_gutter(self) -> None:
+        last = (
+            self.document().blockCount()
+            if self._editing
+            else next((n for n in reversed(self.line_numbers) if n is not None), 0)
+        )
+        metrics = self.fontMetrics()
+        self.marker_width = (
+            metrics.horizontalAdvance(self.change_marker) + 6
+            if self.change_marker
+            else 0
+        )
+        width = metrics.horizontalAdvance("9") * len(str(last)) + 9 + self.marker_width
+        self.setViewportMargins(width, 0, 0, 0)
+        self._position_numbers()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -262,15 +398,19 @@ class _ImagePreview(QWidget):
 
 
 class SourceDiffWidget(PluginMainWidget):
-    """Compare original and current file contents and request hunk actions."""
+    """Compare file versions, edit the working file, and request hunk actions."""
 
     sig_revert_hunk = Signal(int)
     sig_stage_hunk = Signal(int)
+    sig_edit_requested = Signal()
+    sig_save_edit = Signal(str)
+    sig_cancel_edit = Signal()
 
     def __init__(
         self, name: str, plugin: SpyderPluginV2, parent: QWidget | None = None
     ) -> None:
         super().__init__(name, plugin, parent)
+        self._scheme: ColorScheme | None = None
         self.title = QLabel(self)
         self.title.setTextFormat(Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -307,6 +447,8 @@ class SourceDiffWidget(PluginMainWidget):
         self._hunk_controls: dict[int, QWidget] = {}
         self._visible_hunk_rows: set[int] = set()
         self._busy = False
+        self._saving = False
+        self._edit_available = False
 
         sides = QGridLayout(self.comparison)
         sides.setContentsMargins(0, 0, 0, 0)
@@ -329,11 +471,55 @@ class SourceDiffWidget(PluginMainWidget):
         for page in (self.status, self._image_preview, self.snapshot, self.comparison):
             self._pages.addWidget(page)
 
-        layout = QVBoxLayout()
-        layout.addWidget(self.title)
-        layout.addWidget(self._pages, 1)
-        self.setLayout(layout)
-        layout.setSpacing(6)
+        self._preview = QWidget(self)
+        self._edit_button = QPushButton(_("Edit Working File"), self._preview)
+        self._edit_button.clicked.connect(self.sig_edit_requested)
+        preview_header = QHBoxLayout()
+        preview_header.addWidget(self.title, 1)
+        preview_header.addWidget(self._edit_button)
+        preview_layout = QVBoxLayout(self._preview)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(6)
+        preview_layout.addLayout(preview_header)
+        preview_layout.addWidget(self._pages, 1)
+
+        self._edit_page = QWidget(self)
+        self._edit_title = QLabel(self._edit_page)
+        self._edit_title.setTextFormat(Qt.PlainText)
+        self._edit_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._edit_error = QLabel(self._edit_page)
+        self._edit_error.setTextFormat(Qt.PlainText)
+        self._edit_error.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._edit_error.setWordWrap(True)
+        self._edit_editor = _DiffEditor(self._edit_page)
+        self._edit_editor.setAccessibleName(_("Working file editor"))
+        self._edit_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._edit_editor.document().modificationChanged.connect(
+            self._update_edit_actions
+        )
+        self._save_button = QPushButton(_("Save"), self._edit_page)
+        self._save_button.clicked.connect(self._save_edit)
+        self._save_shortcut = QShortcut(QKeySequence.Save, self._edit_page)
+        self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._save_shortcut.activated.connect(self._save_edit)
+        self._cancel_button = QPushButton(_("Cancel"), self._edit_page)
+        self._cancel_button.clicked.connect(self.sig_cancel_edit)
+        edit_header = QHBoxLayout()
+        edit_header.addWidget(self._edit_title, 1)
+        edit_header.addWidget(self._save_button)
+        edit_header.addWidget(self._cancel_button)
+        edit_layout = QVBoxLayout(self._edit_page)
+        edit_layout.setContentsMargins(0, 0, 0, 0)
+        edit_layout.setSpacing(6)
+        edit_layout.addLayout(edit_header)
+        edit_layout.addWidget(self._edit_error)
+        edit_layout.addWidget(self._edit_editor, 1)
+
+        self._views = QStackedWidget(self)
+        self._views.addWidget(self._preview)
+        self._views.addWidget(self._edit_page)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._views)
 
         original_scroll = self.original.verticalScrollBar()
         current_scroll = self.current.verticalScrollBar()
@@ -341,11 +527,14 @@ class SourceDiffWidget(PluginMainWidget):
         current_scroll.valueChanged.connect(original_scroll.setValue)
         self.original.sig_viewport_changed.connect(self._position_actions)
         self.clear_diff()
+        self._update_edit_actions()
 
     def get_title(self) -> str:
         return _("Source Diff")
 
     def get_focus_widget(self) -> QWidget:
+        if self._views.currentWidget() is self._edit_page:
+            return self._edit_editor
         page = self._pages.currentWidget()
         return self.current if page is self.comparison else page
 
@@ -355,14 +544,22 @@ class SourceDiffWidget(PluginMainWidget):
     def update_actions(self) -> None:
         pass
 
+    def set_color_scheme(self, scheme: ColorScheme | None) -> None:
+        """Use Spyder's selected syntax theme for every text view."""
+        if self._scheme == scheme:
+            return
+        self._scheme = scheme
+        for editor in (self.original, self.current, self.snapshot, self._edit_editor):
+            editor.set_color_scheme(scheme)
+
     def set_diff(
         self,
         title: str,
         comparison: DiffComparison,
         *,
+        path: str,
+        old_path: str | None = None,
         keep_scroll: bool = False,
-        original_path: str | None = None,
-        current_path: str | None = None,
     ) -> None:
         """Show aligned original and current lines and the permitted hunk actions."""
         rows = comparison.rows
@@ -382,7 +579,7 @@ class SourceDiffWidget(PluginMainWidget):
         )
         self._set_title(title)
         self.clear_hunk_actions()
-        self._set_comparison_paths(original_path, current_path)
+        self._set_comparison_paths(old_path, path if old_path is not None else None)
         self._comparison_message.setText(comparison.message)
         self._comparison_message.setVisible(bool(comparison.message))
         self._show_page(self.comparison)
@@ -394,7 +591,9 @@ class SourceDiffWidget(PluginMainWidget):
                 for i, row in enumerate(rows)
                 if row.hunk_index is not None and row.original is not None
             ],
-            SpyderPalette.COLOR_ERROR_2,
+            change="deletion",
+            path=old_path if old_path is not None else path,
+            scheme=self._scheme,
         )
         self.current.set_rows(
             [row.current for row in rows],
@@ -404,19 +603,23 @@ class SourceDiffWidget(PluginMainWidget):
                 for i, row in enumerate(rows)
                 if row.hunk_index is not None and row.current is not None
             ],
-            SpyderPalette.COLOR_SUCCESS_2,
+            change="addition",
+            path=path,
+            scheme=self._scheme,
         )
         self._set_actions(comparison)
         for bar, position in zip(scrollbars, positions):
             bar.setValue(position)
         self.original.verticalScrollBar().setValue(scrollbars[0].value())
 
-    def set_snapshot(self, title: str, lines: Sequence[str]) -> None:
+    def set_snapshot(self, title: str, lines: Sequence[str], *, path: str) -> None:
         """Show the saved file in one read-only editor without diff markings."""
         self._set_title(title)
         self.snapshot.setAccessibleDescription(_single_line(title))
         contents = lines or ("",)
-        self.snapshot.set_rows(contents, list(range(1, len(contents) + 1)))
+        self.snapshot.set_rows(
+            contents, list(range(1, len(contents) + 1)), path=path, scheme=self._scheme
+        )
         self._show_page(self.snapshot)
 
     def set_file_status(self, title: str, message: str) -> None:
@@ -448,6 +651,65 @@ class SourceDiffWidget(PluginMainWidget):
         self.title.setText(text)
         self.title.setToolTip(f"<span>{escape(text)}</span>")
         self.title.setVisible(bool(text))
+
+    def set_edit_available(self, available: bool) -> None:
+        self._edit_available = available
+        self._update_edit_actions()
+
+    @property
+    def has_unsaved_edit(self) -> bool:
+        return self._edit_editor.document().isModified()
+
+    def start_edit(self, path: str, text: str) -> None:
+        """Open the working file and keep its draft while previews refresh."""
+        self._edit_title.setText(
+            _("Editing {file}").format(file=_single_line(Path(path).name))
+        )
+        self._edit_title.setToolTip(f"<span>{escape(_single_line(path))}</span>")
+        self.set_edit_error("")
+        self._edit_editor.set_edit_text(text, path, self._scheme)
+        if self._pages.currentWidget() is self.comparison:
+            first_row = self.current.cursorForPosition(QPoint()).blockNumber()
+            line = next(
+                (n for n in self.current.line_numbers[first_row:] if n is not None), 1
+            )
+            block = self._edit_editor.document().findBlockByNumber(line - 1)
+            if block.isValid():
+                self._edit_editor.setTextCursor(QTextCursor(block))
+        self._views.setCurrentWidget(self._edit_page)
+        self._edit_editor.setFocus()
+        self._edit_editor.ensureCursorVisible()
+        self._update_edit_actions()
+
+    def finish_edit(self) -> None:
+        self._views.setCurrentWidget(self._preview)
+        self._edit_editor.clear_rows()
+        self._edit_editor.document().setModified(False)
+        self.get_focus_widget().setFocus()
+
+    def set_edit_error(self, message: str) -> None:
+        self._edit_error.setText(message)
+        self._edit_error.setVisible(bool(message))
+
+    def set_saving(self, saving: bool) -> None:
+        self._saving = saving
+        self._edit_editor.setReadOnly(saving)
+        self._update_edit_actions()
+
+    def _update_edit_actions(self) -> None:
+        self._edit_button.setVisible(self._edit_available)
+        self._edit_button.setEnabled(not self._busy)
+        can_save = self.has_unsaved_edit and not self._saving and not self._busy
+        self._save_button.setEnabled(can_save)
+        self._save_shortcut.setEnabled(can_save)
+        self._cancel_button.setEnabled(not self._saving)
+
+    def _save_edit(self) -> None:
+        if self._save_button.isEnabled():
+            # Keep literal spaces such as NBSP while restoring paragraph breaks.
+            self.sig_save_edit.emit(
+                self._edit_editor.document().toRawText().replace("\u2029", "\n")
+            )
 
     def _set_comparison_paths(
         self, original_path: str | None, current_path: str | None
@@ -484,6 +746,7 @@ class SourceDiffWidget(PluginMainWidget):
         self._busy = busy
         for controls in self._hunk_controls.values():
             controls.setEnabled(not busy)
+        self._update_edit_actions()
 
     def clear_hunk_actions(self) -> None:
         """Remove controls when the comparison no longer matches Git state."""

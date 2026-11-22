@@ -1,13 +1,15 @@
 """Spyder panes and coordination for Git operations."""
 
+from __future__ import annotations
+
 # Standard library imports
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 from weakref import WeakSet
 
@@ -43,6 +45,11 @@ from spyder_gitlens.layout import (
     GitLensLayout,
 )
 from spyder_gitlens.widgets import SourceDiffWidget, _single_line
+from spyder_gitlens.worktree_edit import WorktreeText, read_worktree_text
+
+if TYPE_CHECKING:
+    # Third party imports
+    from spyder.plugins.editor.widgets.editorstack import EditorStack
 
 logger = logging.getLogger(__name__)
 
@@ -101,13 +108,15 @@ class SourceControl(SpyderDockablePlugin):
         self._root: Path | None = None
         self._status: Status | None = None
         self._auto_refresh_paths: set[Path] = set()
-        self._observed_editor_stacks: WeakSet[Any] = WeakSet()
+        self._observed_editor_stacks: WeakSet[EditorStack] = WeakSet()
         self._follows_project = True
         self._worktree_file: ChangeSelection | None = None
         self._keep_worktree_view = False
         self._graph_commit: Commit | None = None
         self._graph_file: Change | None = None
         self._comparison: DiffComparison | None = None
+        self._editable: tuple[Path, WorktreeText] | None = None
+        self._editing: tuple[Path, WorktreeText] | None = None
 
         # Serialize Git operations. Apply completed results only on the Qt thread.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gitlens")
@@ -149,6 +158,9 @@ class SourceControl(SpyderDockablePlugin):
     def on_source_diff_available(self) -> None:
         self._diff.sig_revert_hunk.connect(partial(self._apply_hunk, action="revert"))
         self._diff.sig_stage_hunk.connect(partial(self._apply_hunk, action="stage"))
+        self._diff.sig_edit_requested.connect(self._start_diff_edit)
+        self._diff.sig_save_edit.connect(self._save_diff_edit)
+        self._diff.sig_cancel_edit.connect(self._cancel_diff_edit)
 
     @on_plugin_available(plugin=Plugins.Explorer)
     def on_explorer_available(self) -> None:
@@ -231,6 +243,9 @@ class SourceControl(SpyderDockablePlugin):
             if project_path and self._root is None and not self._reading_repository:
                 self._open_project(project_path)
 
+    def can_close(self) -> bool:
+        return "save_diff" not in self._jobs and self._confirm_discard_edit()
+
     def on_close(self, cancelable: bool = False) -> None:
         self._cancel_jobs()
         self._auto_executor.shutdown(wait=False, cancel_futures=True)
@@ -250,7 +265,11 @@ class SourceControl(SpyderDockablePlugin):
 
     @property
     def _repository_busy(self) -> bool:
-        return self._reading_repository or "mutation" in self._jobs
+        return (
+            self._reading_repository
+            or "mutation" in self._jobs
+            or "save_diff" in self._jobs
+        )
 
     def _enable_terminal(self) -> None:
         self.get_widget().set_terminal_available(True)
@@ -292,8 +311,9 @@ class SourceControl(SpyderDockablePlugin):
             self._discard_job(name)
 
     def _finish_jobs(self) -> None:
-        # Spyder removes Layout before closing external panes, in any order.
-        if self.get_plugin(Plugins.Layout, error=False) is None:
+        if any(
+            self.get_plugin(name, error=False) is None for name in (GRAPH, SOURCE_DIFF)
+        ):
             self._cancel_jobs()
             return
 
@@ -486,11 +506,13 @@ class SourceControl(SpyderDockablePlugin):
     def _clear_diff(self, message: str = "") -> None:
         self._comparison = None
         self._discard_job("diff")
+        self._set_editable(None)
         self._diff.clear_diff(message)
 
     def _keep_read_only_preview(self) -> None:
         self._comparison = None
         self._discard_job("diff")
+        self._set_editable(None)
         self._diff.clear_hunk_actions()
 
     def _clear_repository(self) -> None:
@@ -600,6 +622,7 @@ class SourceControl(SpyderDockablePlugin):
             show,
             keep_view=self._keep_worktree_view or keep_scroll,
             change=change,
+            worktree=self._root if group == "unstaged" else None,
         )
 
     def _load_file_snapshot(
@@ -620,7 +643,7 @@ class SourceControl(SpyderDockablePlugin):
                     title, _("This binary file cannot be displayed as text.")
                 )
             else:
-                self._diff.set_snapshot(title, lines)
+                self._diff.set_snapshot(title, lines, path=path)
 
         self._submit(
             "diff",
@@ -660,7 +683,13 @@ class SourceControl(SpyderDockablePlugin):
                             changes.setFocus()
                     return
                 command = partial(git.worktree_comparison, root, "untracked", change)
-                self._load_diff(change.path, command, show)
+                self._load_diff(
+                    change.path,
+                    command,
+                    show,
+                    change=change,
+                    worktree=root if preview == "text" else None,
+                )
 
         self._submit("diff", partial(inspect_untracked_file, path), loaded, show_status)
 
@@ -733,31 +762,125 @@ class SourceControl(SpyderDockablePlugin):
         command: Callable[[], DiffComparison],
         show: bool,
         *,
+        change: Change,
         keep_view: bool = False,
-        change: Change | None = None,
+        worktree: Path | None = None,
     ) -> None:
         if keep_view:
             self._comparison = None
+            self._set_editable(None)
         else:
             self._clear_diff(_("Loading diff…"))
         if show:
             self.get_plugin(SOURCE_DIFF).switch_to_plugin()
 
-        original_path = current_path = None
-        if change is not None and change.old_path is not None:
-            original_path, current_path = change.old_path, change.path
+        def read() -> tuple[DiffComparison, WorktreeText | None, str]:
+            comparison = command()
+            if worktree is not None:
+                try:
+                    return comparison, read_worktree_text(worktree, change.path), ""
+                except (OSError, git.GitError) as error:
+                    return comparison, None, str(error)
+            return comparison, None, ""
 
-        def loaded(comparison: DiffComparison) -> None:
+        def loaded(result: tuple[DiffComparison, WorktreeText | None, str]) -> None:
+            comparison, text, error = result
             self._comparison = comparison
             self._diff.set_diff(
                 title,
                 comparison,
+                path=change.path,
+                old_path=change.old_path,
                 keep_scroll=keep_view,
-                original_path=original_path,
-                current_path=current_path,
             )
+            if worktree is not None and text is not None:
+                self._set_editable((worktree, text))
+            if error:
+                self.get_widget().set_error(error)
 
-        self._submit("diff", command, loaded, self._clear_diff)
+        self._submit("diff", read, loaded, self._clear_diff)
+
+    def _set_editable(self, file: tuple[Path, WorktreeText] | None) -> None:
+        self._editable = file
+        self._diff.set_edit_available(file is not None)
+
+    def _start_diff_edit(self) -> None:
+        if self._editable is None or self._editing is not None:
+            return
+        self._editing = self._editable
+        _, file = self._editing
+        self._diff.start_edit(str(file.path), file.text)
+        self._check_editor_draft(file.path)
+
+    def _check_editor_draft(self, path: Path) -> bool:
+        for stack, index in self._open_editor_files(path):
+            if stack.data[index].editor.document().isModified():
+                self._diff.set_edit_error(
+                    _(
+                        "This file has unsaved changes in Spyder's Editor. "
+                        "Resolve them there before saving from Source Diff."
+                    )
+                )
+                return False
+        return True
+
+    def _open_editor_files(self, path: Path) -> Iterator[tuple[EditorStack, int]]:
+        for stack in self._observed_editor_stacks:
+            index = stack.has_filename(str(path))
+            if index is not None:
+                yield stack, index
+
+    def _save_diff_edit(self, text: str) -> None:
+        if self._editing is None or self._repository_busy:
+            return
+        root, file = self._editing
+        if not self._check_editor_draft(file.path):
+            return
+
+        def saved(_result: None) -> None:
+            self._diff.set_saving(False)
+            self._editing = None
+            if root == self._root:
+                self._set_editable(None)
+                if self._worktree_file is not None:
+                    group, change = self._worktree_file
+                    if (
+                        group in ("unstaged", "untracked")
+                        and root / change.path == file.path
+                    ):
+                        self._keep_worktree_view = True
+                self._refresh_repository()
+            self._diff.finish_edit()
+            for stack, index in self._open_editor_files(file.path):
+                if not stack.data[index].editor.document().isModified():
+                    try:
+                        stack.reload(index)
+                    except (OSError, UnicodeError) as error:
+                        self.get_widget().set_error(str(error))
+
+        def failed(message: str) -> None:
+            self._diff.set_saving(False)
+            self._diff.set_edit_error(message)
+
+        self._diff.set_edit_error("")
+        self._diff.set_saving(True)
+        self._submit("save_diff", partial(file.save, text), saved, failed)
+
+    def _confirm_discard_edit(self) -> bool:
+        if self._editing is None or not self._diff.has_unsaved_edit:
+            return True
+        dialog = QMessageBox(self._diff)
+        dialog.setIcon(QMessageBox.Warning)
+        dialog.setWindowTitle(_("Unsaved Working File"))
+        dialog.setText(_("Discard your unsaved changes in Source Diff?"))
+        dialog.setStandardButtons(QMessageBox.Discard | QMessageBox.Cancel)
+        dialog.setDefaultButton(QMessageBox.Cancel)
+        return dialog.exec() == QMessageBox.Discard
+
+    def _cancel_diff_edit(self) -> None:
+        if "save_diff" not in self._jobs and self._confirm_discard_edit():
+            self._editing = None
+            self._diff.finish_edit()
 
     def _apply_hunk(self, hunk_index: int, *, action: DiffAction) -> None:
         if self._comparison is None or self._worktree_file is None:

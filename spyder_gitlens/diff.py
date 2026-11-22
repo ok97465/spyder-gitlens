@@ -1,7 +1,8 @@
-"""Expose the read-only Git diff as a Spyder pane."""
+"""Expose Git diffs and working file edits as a Spyder pane."""
 
 # Third party imports
 from qtpy.QtGui import QIcon
+from spyder.api.config.decorators import on_conf_change
 from spyder.api.plugins import Plugins, SpyderDockablePlugin
 
 # Local imports
@@ -10,7 +11,7 @@ from spyder_gitlens.widgets import SourceDiffWidget
 
 
 class SourceDiff(SpyderDockablePlugin):
-    """Dock the read-only diff in Spyder."""
+    """Dock the diff and working file editor in Spyder."""
 
     NAME = SOURCE_DIFF
     CONF_SECTION = NAME
@@ -30,4 +31,12 @@ class SourceDiff(SpyderDockablePlugin):
         return cls.create_icon("files")
 
     def on_initialize(self) -> None:
-        pass
+        self.update_font()
+
+    def update_font(self) -> None:
+        # Appearance also calls this hook when editing the active syntax scheme.
+        self.get_widget().set_color_scheme(self.get_color_scheme())
+
+    @on_conf_change(section="appearance", option="selected")
+    def _update_color_scheme(self, _selected: str) -> None:
+        self.update_font()
