@@ -161,6 +161,73 @@ class GitTests(unittest.TestCase):
         self.assertFalse(comparison.hunks[0].can_stage)
         self.assertFalse(comparison.hunks[0].can_revert)
 
+    def test_stash_pop_conflicts_compare_against_an_available_index_stage(self) -> None:
+        deleted_here = "우리 쪽에서 삭제 [1].txt"
+        deleted_there = "deleted in stash.txt"
+        both_modified = "modified on both sides.txt"
+        both_added = "added on both sides.txt"
+        for path in (deleted_here, deleted_there, both_modified):
+            self.write(path, "base\n")
+        self.git("add", "-A")
+        commit(self.root, "Initial commit")
+
+        for path in (deleted_here, both_modified, both_added):
+            self.write(path, "stashed\n")
+        (self.root / deleted_there).unlink()
+        self.git("add", "-A")
+        self.git("stash", "push")
+
+        for path in (deleted_there, both_modified, both_added):
+            self.write(path, "current branch\n")
+        (self.root / deleted_here).unlink()
+        self.git("add", "-A")
+        commit(self.root, "Current branch changes")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("stash", "pop")
+
+        changes = {change.path: change for change in read_status(self.root).unstaged}
+        self.assertEqual(
+            {path: change.code for path, change in changes.items()},
+            {
+                deleted_here: "DU",
+                deleted_there: "UD",
+                both_modified: "UU",
+                both_added: "AA",
+            },
+        )
+        for path, change in changes.items():
+            with self.subTest(conflict=change.code):
+                comparison = worktree_comparison(self.root, "unstaged", change)
+                self.assertIn("Merge conflict", comparison.message)
+                self.assertTrue(comparison.hunks)
+                for hunk in comparison.hunks:
+                    self.assertFalse(hunk.can_stage)
+                    self.assertFalse(hunk.can_revert)
+                originals = [
+                    row.original for row in comparison.rows if row.original is not None
+                ]
+                currents = [
+                    row.current for row in comparison.rows if row.current is not None
+                ]
+                self.assertEqual(
+                    originals, ["current branch" if path == both_added else "base"]
+                )
+                self.assertEqual(
+                    "\n".join(currents) + "\n", (self.root / path).read_text()
+                )
+
+        self.write(both_added, "current branch\n")
+        unchanged = worktree_comparison(self.root, "unstaged", changes[both_added])
+        self.assertEqual(
+            unchanged.rows, (DiffRow("current branch", "current branch", 1, 1, None),)
+        )
+        self.assertEqual(unchanged.hunks, ())
+        self.assertIn("Merge conflict", unchanged.message)
+
+        (self.root / deleted_there).unlink()
+        removed = worktree_comparison(self.root, "unstaged", changes[deleted_there])
+        self.assertEqual(removed.rows, (DiffRow("base", None, 1, None, 0),))
+
     def test_blob_snapshots_use_the_git_side_even_when_the_file_is_missing_or_recreated(
         self,
     ) -> None:

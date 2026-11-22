@@ -4,13 +4,16 @@
 import os
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import batched, groupby, zip_longest
 from pathlib import Path
 from typing import Literal
 
 ChangeGroup = Literal["staged", "unstaged", "untracked"]
 DiffAction = Literal["stage", "revert"]
+# Porcelain conflict codes identify which stages exist for the path.
+_CONFLICT_STAGES = {"DD": 1, "AU": 2, "UD": 1, "UA": 3, "DU": 1, "AA": 2, "UU": 1}
+CONFLICT_CODES = frozenset(_CONFLICT_STAGES)
 _TREE_DIFF = ("diff-tree", "--root", "-r", "--no-commit-id")
 _COMPARISON_OPTIONS = (
     "--patch",
@@ -532,10 +535,10 @@ def _comparison_rows(
 
 
 def read_blob_lines(
-    root: Path, path: str, revision: str | None = None
+    root: Path, path: str, revision: str | None = None, *, index_stage: int = 0
 ) -> tuple[str, ...] | None:
     """Read a Git blob as numbered-view lines, using the index by default."""
-    object_name = f":0:{path}" if revision is None else f"{revision}:{path}"
+    object_name = f":{index_stage}:{path}" if revision is None else f"{revision}:{path}"
     contents = _git(root, "cat-file", "blob", "--", object_name)
     # Git's default binary check looks for a NUL in the first 8000 bytes.
     if b"\0" in contents[:8000]:
@@ -546,9 +549,14 @@ def read_blob_lines(
 
 
 def _unchanged_comparison(
-    root: Path, path: str, *, revision: str | None = None, patch: bytes = b""
+    root: Path,
+    path: str,
+    *,
+    revision: str | None = None,
+    index_stage: int = 0,
+    patch: bytes = b"",
 ) -> DiffComparison:
-    lines = read_blob_lines(root, path, revision)
+    lines = read_blob_lines(root, path, revision, index_stage=index_stage)
     if lines is None:
         return DiffComparison(
             (), (), "This binary file cannot be displayed as text.", patch
@@ -560,10 +568,36 @@ def _unchanged_comparison(
     return DiffComparison(rows, (), raw_patch=patch)
 
 
+def _conflict_comparison(root: Path, change: Change) -> DiffComparison:
+    stage = _CONFLICT_STAGES[change.code]
+    option, basis = {
+        1: ("--base", "the common ancestor"),
+        2: ("--ours", "our version"),
+        3: ("--theirs", "their version"),
+    }[stage]
+    # Select one index stage for a two-sided patch and omit the unmerged record.
+    patch = _git(
+        root, "diff", *_COMPARISON_OPTIONS, option, "--diff-filter=u", "--", change.path
+    )
+    comparison = (
+        _comparison_rows(patch)
+        if patch
+        else _unchanged_comparison(root, change.path, index_stage=stage)
+    )
+    message = (
+        f"Merge conflict ({change.code}). Comparing {basis} with the working tree."
+    )
+    if not comparison.rows:
+        message += " No text diff is available for this file."
+    return replace(comparison, message=message)
+
+
 def worktree_comparison(
     root: Path, group: ChangeGroup, change: Change, *, include_unchanged: bool = False
 ) -> DiffComparison:
     """Read aligned file lines and available hunk actions."""
+    if group == "unstaged" and change.code in CONFLICT_CODES:
+        return _conflict_comparison(root, change)
     patch = _worktree_patch(root, group, change)
     if change.old_path is not None and b"\nsimilarity index 100%\n" in patch:
         path = change.old_path if group == "unstaged" else change.path

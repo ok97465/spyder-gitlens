@@ -34,9 +34,9 @@ from spyder.utils.icon_manager import get_icon_by_extension_or_type
 from spyder.utils.palette import SpyderPalette
 
 # Local imports
+from spyder_gitlens.git import CONFLICT_CODES
 from spyder_gitlens.widgets import (
     ACTION_BUTTON_STYLE,
-    CONFLICT_CODES,
     _single_line,
     change_status_label,
     display_path,

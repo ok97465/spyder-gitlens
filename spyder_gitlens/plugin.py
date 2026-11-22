@@ -29,6 +29,7 @@ from spyder_gitlens import git
 from spyder_gitlens.changes_widget import SourceControlWidget
 from spyder_gitlens.file_preview import inspect_untracked_file
 from spyder_gitlens.git import (
+    CONFLICT_CODES,
     Change,
     ChangeGroup,
     Commit,
@@ -537,6 +538,11 @@ class SourceControl(SpyderDockablePlugin):
             (item for item in getattr(status, group) if item.path == previous.path),
             None,
         )
+        if previous.code in CONFLICT_CODES or (
+            change is not None and change.code in CONFLICT_CODES
+        ):
+            # A retained comparison can refer to index stages that no longer exist.
+            self._keep_worktree_view = False
         if change is not None and (change == previous or not self._keep_worktree_view):
             self._worktree_file = (group, change)
             return False

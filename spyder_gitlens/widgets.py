@@ -42,6 +42,7 @@ from spyder.utils.palette import SpyderPalette
 # Local imports
 from spyder_gitlens.diff_colors import contrast_ratio, readable_foreground
 from spyder_gitlens.diff_highlight import DiffHighlight
+from spyder_gitlens.git import CONFLICT_CODES
 
 if TYPE_CHECKING:
     # Standard library imports
@@ -76,7 +77,6 @@ ACTION_BUTTON_STYLE = f"""
     }}
 """
 
-CONFLICT_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
 _CHANGE_MARKS = {
     "addition": ("+", "SUCCESS"),
     "deletion": ("−", "ERROR"),
