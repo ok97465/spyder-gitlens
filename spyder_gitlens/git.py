@@ -182,6 +182,7 @@ def read_status(root: Path, *, optional_locks: bool = True) -> Status:
     staged = []
     unstaged = []
     untracked = []
+    modified_paths = set()
     records = iter(output.split(b"\0"))
     for record in records:
         if record.startswith(b"# branch.head "):
@@ -198,17 +199,40 @@ def read_status(root: Path, *, optional_locks: bool = True) -> Status:
             _, codes, *_, path = record.split(b" ", 10)
             unstaged.append(Change(os.fsdecode(path), codes.decode("ascii")))
         elif record.startswith((b"1 ", b"2 ")):
-            if record.startswith(b"1 "):
-                _, codes, *_, path = record.split(b" ", 8)
-                original = None
-            else:
-                _, codes, *_, path = record.split(b" ", 9)
-                original = os.fsdecode(next(records))
+            has_old_path = record.startswith(b"2 ")
+            _, codes, submodule, *_, path = record.split(b" ", 9 if has_old_path else 8)
+            original = os.fsdecode(next(records)) if has_old_path else None
             filename = os.fsdecode(path)
+            if submodule == b"N..." and codes[1:] == b"M":
+                modified_paths.add(filename)
             for code, changes in zip(codes.decode("ascii"), (staged, unstaged)):
                 if code != ".":
                     old_path = original if code in ("R", "C") else None
                     changes.append(Change(filename, code, old_path))
+
+    if modified_paths:
+        # A line-ending conversion can leave a stale size in the index stat
+        # cache. Check the contents without writing the refreshed index.
+        differences = _git(
+            root,
+            "-c",
+            "diff.autoRefreshIndex=true",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+            "--",
+            optional_locks=False,
+        )
+        changed_paths = set(os.fsdecode(differences).split("\0"))
+        unstaged = [
+            change
+            for change in unstaged
+            if change.path not in modified_paths or change.path in changed_paths
+        ]
 
     if branch == "(detached)":
         branch = "Detached HEAD"

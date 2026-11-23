@@ -508,6 +508,38 @@ class GitTests(unittest.TestCase):
             ),
         )
 
+    def test_reverting_crlf_hunk_removes_only_the_unstaged_change(self) -> None:
+        self.git("config", "core.autocrlf", "input")
+        self.git("config", "diff.autoRefreshIndex", "false")
+        filename = "한글 [a].txt"
+        other = "other.txt"
+        path = self.root / filename
+        self.write(filename, "committed\n")
+        self.write(other, "original\n")
+        self.git("add", "-A")
+        commit(self.root, "Initial commit")
+
+        path.write_bytes(b"staged\r\n")
+        self.git("add", "--", filename)
+        path.write_bytes(b"unstaged\r\n")
+        self.write(other, "still changed\n")
+        change = Change(filename, "M")
+        other_change = Change(other, "M")
+        self.assertCountEqual(read_status(self.root).unstaged, (change, other_change))
+
+        comparison = worktree_comparison(self.root, "unstaged", change)
+        apply_worktree_hunk(self.root, "unstaged", change, comparison, 0, "revert")
+
+        self.assertEqual(path.read_bytes(), b"staged\n")
+        self.assertEqual(self.git("show", f":{filename}"), "staged")
+        self.assertFalse(worktree_comparison(self.root, "unstaged", change).raw_patch)
+        # Reversal writes LF, so the index's cached CRLF size can still report M.
+        for optional_locks in (True, False):
+            with self.subTest(optional_locks=optional_locks):
+                status = read_status(self.root, optional_locks=optional_locks)
+                self.assertEqual(status.staged, (change,))
+                self.assertEqual(status.unstaged, (other_change,))
+
     def test_reverting_to_an_empty_tracked_file_keeps_a_blank_numbered_line(
         self,
     ) -> None:
