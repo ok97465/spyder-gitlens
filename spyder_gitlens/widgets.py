@@ -168,6 +168,7 @@ class _DiffLineNumbers(QWidget):
             if number is None:
                 continue
             if show_change_marks and row in self.editor.changed_rows:
+                painter.fillRect(self.width() - 3, top, 3, height, self.mark_color)
                 painter.setFont(bold_font)
                 painter.setPen(self.mark_color)
                 painter.drawText(

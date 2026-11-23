@@ -8,10 +8,11 @@ import unittest
 from qtpy.QtGui import QColor, QImage, QPalette, QTextCursor
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QApplication, QTextEdit, QWidget
+from spyder.utils.palette import SpyderPalette
 from spyder.utils.theme_manager import THEME_MANAGER
 
 # Local imports
-from spyder_gitlens.diff_colors import contrast_ratio
+from spyder_gitlens.diff_colors import blend, contrast_ratio
 from spyder_gitlens.diff_highlight import DiffHighlight
 from spyder_gitlens.widgets import _DiffEditor
 
@@ -98,15 +99,23 @@ class DiffHighlightTests(unittest.TestCase):
         rendered = editor.viewport().grab().toImage()
         rows = {row: (top, height) for row, top, height in editor.visible_lines()}
 
-        def fill_at(image: QImage, row: int) -> QColor:
+        def fill_at(image: QImage, row: int, right_margin: int = 10) -> QColor:
             top, height = rows[row]
+            scale = image.devicePixelRatio()
             return image.pixelColor(
-                image.width() - 10,
-                round((top + height / 2) * image.devicePixelRatio()),
+                image.width() - round(right_margin * scale),
+                round((top + height / 2) * scale),
             )
 
         self.assertEqual(fill_at(rendered, 1), QColor(scheme["background"]))
-        self.assertNotEqual(fill_at(rendered, 0), fill_at(rendered, 1))
+        addition = QColor(SpyderPalette.COLOR_SUCCESS_2)
+        self.assertEqual(
+            fill_at(rendered, 0), blend(fill_at(rendered, 1), addition, 0.45)
+        )
+        gutter = editor._number_gutter
+        rendered_gutter = gutter.grab().toImage()
+        self.assertEqual(fill_at(rendered_gutter, 0, right_margin=1), gutter.mark_color)
+        self.assertEqual(fill_at(rendered_gutter, 1, right_margin=1), gutter.background)
         for row in (0, 1):
             self.assertGreaterEqual(
                 contrast_ratio(
@@ -120,7 +129,10 @@ class DiffHighlightTests(unittest.TestCase):
         editor.set_color_scheme(self.light)
         self.app.processEvents()
         recolored = editor.viewport().grab().toImage()
-        self.assertNotEqual(fill_at(recolored, 0), fill_at(rendered, 0))
+        self.assertEqual(
+            fill_at(recolored, 0),
+            blend(QColor(self.light["background"]), addition, 0.45),
+        )
         self.assertEqual(editor.changed_rows, {0})
         editor.clear_rows()
         self.assertFalse(editor.changed_rows)

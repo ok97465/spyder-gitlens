@@ -127,7 +127,7 @@ class DiffHighlight:
         base = QColor(scheme["background"])
         self.gutter_background = QColor(scheme["sideareas"])
         self.changed_background = (
-            blend(base, QColor(self._change_color), 0.09)
+            blend(base, QColor(self._change_color), 0.45)
             if self._change_color is not None
             else base
         )
