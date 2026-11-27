@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 # Standard library imports
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from html import escape
 from itertools import pairwise, zip_longest
+from operator import itemgetter
 from typing import TYPE_CHECKING, Literal
 
 # Third party imports
-from qtpy.QtCore import QPoint, QRect, Qt, Signal
+from qtpy.QtCore import QPoint, QRect, Qt, QTimer, Signal
 from qtpy.QtGui import (
     QColor,
     QFont,
@@ -42,7 +46,7 @@ from spyder.utils.palette import SpyderPalette
 # Local imports
 from spyder_gitlens.diff_colors import contrast_ratio, readable_foreground
 from spyder_gitlens.diff_highlight import DiffHighlight
-from spyder_gitlens.git import CONFLICT_CODES
+from spyder_gitlens.git import CONFLICT_CODES, DraftHunks, GitError, draft_hunks
 
 if TYPE_CHECKING:
     # Standard library imports
@@ -82,6 +86,8 @@ _CHANGE_MARKS = {
     "addition": ("+", "SUCCESS"),
     "deletion": ("−", "ERROR"),
 }
+_DRAFT_DIFF_WORKER = ThreadPoolExecutor(max_workers=1)
+type Spacers = tuple[int, int, dict[int, int]]
 _CHANGE_STATUS_LABELS = {
     "A": _("Added"),
     "C": _("Copied"),
@@ -118,6 +124,17 @@ def change_status_label(code: str) -> str:
     """Describe a Git change in the Changes and Graph panes."""
     status = "U" if code in CONFLICT_CODES else code
     return _CHANGE_STATUS_LABELS.get(status, _("Unknown status"))
+
+
+def _alignment_spacers(positions: Sequence[int], row_count: int) -> Spacers:
+    top = positions[0] if positions else 0
+    bottom = max(0, row_count - 1 - (positions[-1] if positions else 0))
+    gaps = {
+        number: current - previous - 1
+        for number, (previous, current) in enumerate(pairwise(positions), start=1)
+        if current > previous + 1
+    }
+    return top, bottom, gaps
 
 
 class _DiffLineNumbers(QWidget):
@@ -162,12 +179,11 @@ class _DiffLineNumbers(QWidget):
         bold_font = QFont(font)
         bold_font.setBold(True)
         active = self.editor.active_row()
-        show_change_marks = self.editor.show_change_marks
         for row, top, height in self.editor.visible_lines():
             number = self.editor.line_number(row)
             if number is None:
                 continue
-            if show_change_marks and row in self.editor.changed_rows:
+            if self.editor.is_changed(row):
                 painter.fillRect(self.width() - 3, top, 3, height, self.mark_color)
                 painter.setFont(bold_font)
                 painter.setPen(self.mark_color)
@@ -201,7 +217,8 @@ class _DiffEditor(QTextEdit):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.line_numbers: list[int | None] = []
-        self.changed_rows: frozenset[int] = frozenset()
+        self._change_ranges: list[tuple[QTextCursor, QTextCursor]] = []
+        self._spacers: dict[int, int] = {}
         self.change_marker = ""
         self.marker_width = 0
         self._change_colors: tuple[str, ...] = ()
@@ -229,10 +246,10 @@ class _DiffEditor(QTextEdit):
         path: str,
         scheme: ColorScheme | None,
     ) -> None:
-        """Fill the editor while keeping missing lines aligned with the other side."""
+        """Fill the read-only editor with source text and any padding rows."""
         self.clear_rows()
+        self.document().setUndoRedoEnabled(False)
         self.line_numbers = numbers
-        self._set_change_marks(change, changed_lines)
         self.setPlainText(
             "\n".join(
                 (line or "")
@@ -244,6 +261,7 @@ class _DiffEditor(QTextEdit):
         )
 
         self._set_line_height()
+        self._set_change_marks(change, changed_lines)
         self._highlight_source(path, scheme)
 
     def set_edit_text(
@@ -252,7 +270,7 @@ class _DiffEditor(QTextEdit):
         path: str,
         scheme: ColorScheme | None,
         rows: Sequence[DiffRow],
-    ) -> None:
+    ) -> list[int]:
         """Load the file's text with alignment spacing outside the text buffer."""
         self.clear_rows()
         self._editing = True
@@ -269,10 +287,16 @@ class _DiffEditor(QTextEdit):
                 positions.append(position)
         self._set_change_marks("addition", changed_lines)
         if positions:
-            self._align_worktree_blocks(positions, len(rows))
+            row_count = len(rows)
+            if document.blockCount() > len(positions):
+                # Put the empty block after a final newline below any deleted lines.
+                positions.append(row_count)
+                row_count += 1
+            self.set_spacers(*_alignment_spacers(positions, row_count))
         document.setUndoRedoEnabled(True)
         document.setModified(False)
         self._highlight_source(path, scheme)
+        return changed_lines
 
     def _set_line_height(self) -> None:
         cursor = QTextCursor(self.document())
@@ -286,36 +310,102 @@ class _DiffEditor(QTextEdit):
         )
         cursor.mergeBlockFormat(block_format)
 
-    def _align_worktree_blocks(self, positions: list[int], row_count: int) -> None:
+    def set_spacers(self, top: int, bottom: int, gaps: dict[int, int]) -> None:
+        """Lay out empty rows outside the original source text."""
         document = self.document()
         root = document.rootFrame()
         frame_format = root.frameFormat()
         margin = document.documentMargin()
-        frame_format.setTopMargin(margin + positions[0] * self._line_height)
-        if document.blockCount() > len(positions):
-            # The empty block after a final newline comes after any deleted lines.
-            positions = [*positions, row_count]
-        else:
-            trailing_rows = row_count - positions[-1] - 1
-            frame_format.setBottomMargin(margin + trailing_rows * self._line_height)
-        root.setFrameFormat(frame_format)
-        for number, (previous, current) in enumerate(pairwise(positions), start=1):
-            missing = current - previous - 1
-            if missing:
-                cursor = QTextCursor(document.findBlockByNumber(number))
-                block_format = cursor.blockFormat()
-                block_format.setTopMargin(missing * self._line_height)
-                cursor.setBlockFormat(block_format)
+        top_margin = margin + top * self._line_height
+        bottom_margin = margin + bottom * self._line_height
+        frame_changed = (
+            frame_format.topMargin() != top_margin
+            or frame_format.bottomMargin() != bottom_margin
+        )
+        if not frame_changed and gaps == self._spacers:
+            return
+        batch = QTextCursor(document)
+        batch.beginEditBlock()
+        try:
+            if frame_changed:
+                frame_format.setTopMargin(top_margin)
+                frame_format.setBottomMargin(bottom_margin)
+                root.setFrameFormat(frame_format)
+            for number in self._spacers.keys() | gaps.keys():
+                missing = gaps.get(number, 0)
+                if self._spacers.get(number, 0) != missing:
+                    cursor = QTextCursor(document.findBlockByNumber(number))
+                    block_format = cursor.blockFormat()
+                    block_format.setTopMargin(missing * self._line_height)
+                    cursor.setBlockFormat(block_format)
+        finally:
+            batch.endEditBlock()
+        self._spacers = gaps
+        self._position_numbers()
+
+    def layout_spacers(self) -> Iterator[tuple[int, int]]:
+        """Yield the current visual gaps, including margins moved by edits."""
+        document = self.document()
+        frame = document.rootFrame().frameFormat()
+        margin = document.documentMargin()
+        bottom = round((frame.bottomMargin() - margin) / self._line_height)
+        blocks = range(document.blockCount())
+        layout = document.documentLayout()
+
+        def padding_before(row: int) -> int:
+            block = document.findBlockByNumber(row)
+            position = layout.blockBoundingRect(block).top()
+            return round((position - margin) / self._line_height) - row
+
+        # Find only the blocks after gaps, even when the file is long.
+        last_padding = padding_before(blocks[-1])
+        row, padding = 0, 0
+        while padding < last_padding:
+            row = bisect_right(blocks, padding, lo=row, key=padding_before)
+            next_padding = padding_before(row)
+            yield row, next_padding - padding
+            padding = next_padding
+        if bottom:
+            yield len(blocks), bottom
 
     def _set_change_marks(
         self, change: Literal["addition", "deletion"] | None, lines: Sequence[int]
     ) -> None:
-        if change is not None and lines:
-            self.changed_rows = frozenset(lines)
+        if change is not None:
             self.change_marker, role = _CHANGE_MARKS[change]
             self._change_colors = tuple(
                 getattr(SpyderPalette, f"COLOR_{role}_{shade}") for shade in range(1, 6)
             )
+        self.set_changed_lines(lines)
+
+    def set_changed_lines(self, lines: Sequence[int]) -> None:
+        ranges = []
+        for row in lines:
+            if ranges and row == ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], row + 1)
+            else:
+                ranges.append((row, row + 1))
+        self.set_change_ranges(ranges)
+
+    def set_change_ranges(self, ranges: Sequence[tuple[int, int]]) -> None:
+        document = self.document()
+        self._change_ranges = []
+        for first, stop in ranges:
+            start = QTextCursor(document.findBlockByNumber(first))
+            end = QTextCursor(document.findBlockByNumber(stop - 1))
+            if not start.isNull() and not end.isNull():
+                end.movePosition(QTextCursor.EndOfBlock)
+                self._change_ranges.append((start, end))
+        self.refresh_change_marks()
+
+    def is_changed(self, row: int) -> bool:
+        index = bisect_left(
+            self._change_ranges, row, key=lambda span: span[1].blockNumber()
+        )
+        return (
+            index < len(self._change_ranges)
+            and self._change_ranges[index][0].blockNumber() <= row
+        )
 
     def _highlight_source(self, path: str, scheme: ColorScheme | None) -> None:
         self._highlight = DiffHighlight(
@@ -342,8 +432,10 @@ class _DiffEditor(QTextEdit):
 
     def refresh_change_marks(self) -> None:
         selections = []
-        if self._highlight is not None and self.show_change_marks:
-            for row in sorted(self.changed_rows):
+        if self._highlight is not None and self._change_ranges:
+            for row, _, _ in self.visible_lines():
+                if not self.is_changed(row):
+                    continue
                 selection = QTextEdit.ExtraSelection()
                 selection.cursor = QTextCursor(self.document().findBlockByNumber(row))
                 selection.format.setBackground(self._highlight.changed_background)
@@ -352,9 +444,9 @@ class _DiffEditor(QTextEdit):
         self.setExtraSelections(selections)
         self._number_gutter.update()
 
-    @property
-    def show_change_marks(self) -> bool:
-        return not self._editing or not self.document().isModified()
+    def raw_text(self) -> str:
+        """Return file text with Qt's paragraph separators restored to LF."""
+        return self.document().toRawText().replace("\u2029", "\n")
 
     def clear_rows(self) -> None:
         """Release the previous text, line numbers, and highlighting."""
@@ -362,9 +454,10 @@ class _DiffEditor(QTextEdit):
             self._highlight.close()
             self._highlight = None
         self._editing = False
+        self._spacers = {}
         self.setReadOnly(True)
         self.line_numbers = []
-        self.changed_rows = frozenset()
+        self._change_ranges.clear()
         self.change_marker = ""
         self._change_colors = ()
         self.setExtraSelections([])
@@ -470,7 +563,7 @@ class _DiffEditor(QTextEdit):
         self._number_gutter.setGeometry(
             area.left() - width, area.top(), width, area.height()
         )
-        self._number_gutter.update()
+        self.refresh_change_marks()
         self.sig_viewport_changed.emit()
 
 
@@ -554,7 +647,20 @@ class _DiffView(QWidget):
         self._saving = False
         self._edit_available = False
         self._scroll_linked = False
+        self._saved_scroll_linked = False
         self._syncing_scroll = False
+        self._original_text: str | None = None
+        self._saved_marks: tuple[Sequence[int], Sequence[int]] = ((), ())
+        self._saved_spacers: Spacers = (0, 0, {})
+        self._draft_job: Future[DraftHunks] | None = None
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(150)
+        self._draft_timer.timeout.connect(self._compare_draft)
+        self._draft_poll = QTimer(self)
+        self._draft_poll.setInterval(15)
+        self._draft_poll.timeout.connect(self._finish_draft_diff)
+        self._saved_message = ""
 
         sides = self._comparison_layout = QGridLayout(self.comparison)
         sides.setContentsMargins(0, 0, 0, 0)
@@ -582,6 +688,7 @@ class _DiffView(QWidget):
         self._edit_error.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._edit_error.setWordWrap(True)
         self.current.document().modificationChanged.connect(self._edit_modified)
+        self.current.textChanged.connect(self._queue_draft_diff)
         self._save_button = QPushButton(_("Save"), self)
         self._save_button.clicked.connect(self.save_edit)
         self._cancel_button = QPushButton(_("Cancel Edits"), self)
@@ -638,6 +745,12 @@ class _DiffView(QWidget):
         finally:
             self._syncing_scroll = False
 
+    def _set_scroll_linked(self, linked: bool) -> None:
+        self._scroll_linked = linked
+        self.original.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff if linked else Qt.ScrollBarAsNeeded
+        )
+
     def set_diff(
         self,
         title: str,
@@ -672,10 +785,8 @@ class _DiffView(QWidget):
         matches_worktree = worktree_text is None or self._worktree_rows_match(
             rows, worktree_text
         )
-        self._scroll_linked = matches_worktree and worktree_text != ""
-        self.original.setVerticalScrollBarPolicy(
-            Qt.ScrollBarAlwaysOff if self._scroll_linked else Qt.ScrollBarAsNeeded
-        )
+        self._saved_scroll_linked = matches_worktree and worktree_text != ""
+        self._set_scroll_linked(self._saved_scroll_linked)
         self._set_title(title)
         self.clear_hunk_actions()
         self._set_comparison_headings(
@@ -684,24 +795,49 @@ class _DiffView(QWidget):
         self.original.setVisible(bool(rows))
         self.original_heading.setVisible(bool(rows))
         self._comparison_layout.setColumnStretch(0, int(bool(rows)))
-        self._comparison_message.setText(comparison.message)
-        self._comparison_message.setVisible(bool(comparison.message))
+        self._saved_message = comparison.message
+        self._set_comparison_message(comparison.message)
         self._show_page(self.comparison)
-        original_lines = [row.original for row in rows]
-        original_numbers = [row.original_number for row in rows]
-        if self._scroll_linked and worktree_text and worktree_text.endswith("\n"):
-            original_lines.append(None)
-            original_numbers.append(None)
+        self._load_comparison_rows(
+            comparison, old_path or path, path, worktree_text, matches_worktree
+        )
+        if not self._read_only and matches_worktree:
+            self._set_actions(comparison)
+        for bar, position in zip(scrollbars, positions):
+            bar.setValue(position)
+        self._sync_vertical_scroll(original_scroll, current_scroll.value())
+
+    def _load_comparison_rows(
+        self,
+        comparison: DiffComparison,
+        original_path: str,
+        path: str,
+        worktree_text: str | None,
+        matches_worktree: bool,
+    ) -> None:
+        rows = comparison.rows
+        original_positions = []
+        original_lines = []
+        original_numbers = []
+        original_marks = []
+        live_diff = worktree_text is not None and matches_worktree and bool(rows)
+        for position, row in enumerate(rows):
+            if row.original is not None:
+                if live_diff:
+                    original_positions.append(position)
+                if row.hunk_index is not None:
+                    original_marks.append(len(original_lines))
+            elif live_diff:
+                continue
+            original_lines.append(row.original)
+            original_numbers.append(row.original_number)
+
         self.original.set_rows(
             original_lines,
             original_numbers,
-            [
-                i
-                for i, row in enumerate(rows)
-                if row.hunk_index is not None and row.original is not None
-            ],
+            original_marks,
             change="deletion",
-            path=old_path if old_path is not None else path,
+            path=original_path,
             scheme=self._scheme,
         )
         if worktree_text is None:
@@ -717,23 +853,130 @@ class _DiffView(QWidget):
                 path=path,
                 scheme=self._scheme,
             )
-        else:
-            self.current.set_edit_text(
-                worktree_text, path, self._scheme, rows if matches_worktree else ()
+            return
+
+        current_marks = self.current.set_edit_text(
+            worktree_text, path, self._scheme, rows if matches_worktree else ()
+        )
+        if live_diff:
+            ends_with_newline = comparison.original_ends_with_newline
+            if ends_with_newline is None:
+                ends_with_newline = worktree_text.endswith("\n")
+            self._original_text = "\n".join(
+                line.removesuffix("\r") for line in original_lines if line is not None
+            ).removeprefix("\ufeff")
+            if original_lines and ends_with_newline:
+                self._original_text += "\n"
+            row_count = len(rows) + int(worktree_text.endswith("\n"))
+            self._saved_spacers = _alignment_spacers(original_positions, row_count)
+            self._saved_marks = original_marks, current_marks
+            self.original.set_spacers(*self._saved_spacers)
+        self._edit_available = True
+        self._update_edit_actions()
+
+    def _cancel_draft_diff(self) -> None:
+        self._draft_timer.stop()
+        self._draft_poll.stop()
+        if self._draft_job is not None:
+            self._draft_job.cancel()
+            self._draft_job = None
+
+    def _queue_draft_diff(self) -> None:
+        if self.has_unsaved_edit and self._original_text is not None:
+            self._cancel_draft_diff()
+            self._draft_timer.start()
+
+    def _compare_draft(self) -> None:
+        if self.has_unsaved_edit and self._original_text is not None:
+            self._draft_job = _DRAFT_DIFF_WORKER.submit(
+                draft_hunks, self._original_text, self.current.raw_text()
             )
-            self._edit_available = True
-            self._update_edit_actions()
-        if not self._read_only and matches_worktree:
-            self._set_actions(comparison)
-        for bar, position in zip(scrollbars, positions):
-            bar.setValue(position)
-        self._sync_vertical_scroll(original_scroll, current_scroll.value())
+            self._draft_poll.start()
+
+    def _finish_draft_diff(self) -> None:
+        future = self._draft_job
+        if future is None or not future.done():
+            return
+        self._draft_job = None
+        self._draft_poll.stop()
+        try:
+            hunks = future.result()
+        except (GitError, OSError, UnicodeError) as error:
+            self._set_comparison_message(
+                _("Could not update the draft diff: {error}").format(error=error)
+            )
+            return
+        self._set_comparison_message(self._saved_message)
+        self.original.set_change_ranges(
+            [(old, old + count) for old, count, _, _ in hunks if count]
+        )
+        self.current.set_change_ranges(
+            [(new, new + count) for _, _, new, count in hunks if count]
+        )
+        self._align_draft(hunks)
+
+    def _align_draft(self, hunks: DraftHunks) -> None:
+        # Use the editable document's actual gaps. Edits and undo can move those
+        # margins, and changing them separately would alter Qt's undo history.
+        gaps: dict[int, int] = defaultdict(int)
+        for old, old_count, _, new_count in hunks:
+            gaps[old + old_count] += new_count - old_count
+        current = self.current.document()
+        original_count = len(self.original.line_numbers) if self._original_text else 0
+        final_empty_block = (
+            current.blockCount() > 1 and current.lastBlock().length() == 1
+        )
+        current_count = current.blockCount() - final_empty_block
+        for row, padding in self.current.layout_spacers():
+            original_row = original_count if row >= current_count else row
+            if row < current_count:
+                preceding = bisect_right(hunks, row, key=itemgetter(2))
+                if preceding:
+                    old, old_count, new, new_count = hunks[preceding - 1]
+                    offset = row - new
+                    if offset < new_count:
+                        original_row = old + min(offset, old_count)
+                    else:
+                        original_row = old + old_count + offset - new_count
+            gaps[original_row] += padding
+
+        # A new deletion can leave rows without space on the editable side.
+        # Keep both scrollbars available so every original line remains reachable.
+        linked = not current.isEmpty() and all(gap >= 0 for gap in gaps.values())
+        if original_count:
+            top = max(0, gaps.pop(0, 0))
+            bottom = max(0, gaps.pop(original_count, 0)) + final_empty_block
+        else:
+            top = 0
+            # QTextDocument always has one block, even for an empty original.
+            bottom = max(0, gaps.pop(0, 0) + final_empty_block - 1)
+        spacers = top, bottom, {row: gap for row, gap in gaps.items() if gap > 0}
+        self._apply_alignment(spacers, linked)
+
+    def _apply_alignment(self, spacers: Spacers, linked: bool) -> None:
+        self._syncing_scroll = True
+        try:
+            self._set_scroll_linked(linked)
+            self.original.set_spacers(*spacers)
+        finally:
+            self._syncing_scroll = False
+        self._sync_vertical_scroll(
+            self.original.verticalScrollBar(), self.current.verticalScrollBar().value()
+        )
+
+    def _set_comparison_message(self, message: str) -> None:
+        self._comparison_message.setText(message)
+        self._comparison_message.setVisible(bool(message))
 
     @staticmethod
     def _worktree_rows_match(rows: Sequence[DiffRow], text: str) -> bool:
         # Qt renders U+2028 as a line break inside the same text block.
         if "\u2028" in text:
             return False
+        if not text and len(rows) == 1:
+            row = rows[0]
+            if row.original == row.current == "" and row.hunk_index is None:
+                return True
         lines = text.split("\n")
         if not lines[-1]:
             lines.pop()
@@ -805,6 +1048,10 @@ class _DiffView(QWidget):
 
     def finish_edit(self) -> None:
         self._edit_available = False
+        self._original_text = None
+        self._saved_marks = (), ()
+        self._saved_spacers = 0, 0, {}
+        self._cancel_draft_diff()
         self.set_edit_error("")
         self._update_edit_actions()
 
@@ -818,7 +1065,12 @@ class _DiffView(QWidget):
 
     def _edit_modified(self, modified: bool) -> None:
         if self._edit_available:
-            self.current.refresh_change_marks()
+            if not modified and self._original_text is not None:
+                self._cancel_draft_diff()
+                self._set_comparison_message(self._saved_message)
+                self.original.set_changed_lines(self._saved_marks[0])
+                self.current.set_changed_lines(self._saved_marks[1])
+                self._apply_alignment(self._saved_spacers, self._saved_scroll_linked)
             self._update_edit_actions()
             self.sig_edit_modified.emit(modified)
 
@@ -833,15 +1085,13 @@ class _DiffView(QWidget):
         self._save_button.setEnabled(can_save)
         self._cancel_button.setEnabled(dirty and not self._saving)
         self._action_gutter.setEnabled(not self._busy and not dirty)
+        self._position_actions()
         self.sig_can_save_edit.emit(can_save)
 
     def save_edit(self) -> None:
         """Request a save for the current working file draft."""
         if self.can_save_edit:
-            # Keep literal spaces such as NBSP while restoring paragraph breaks.
-            self.sig_save_edit.emit(
-                self.current.document().toRawText().replace("\u2029", "\n")
-            )
+            self.sig_save_edit.emit(self.current.raw_text())
 
     def _set_comparison_headings(
         self,
@@ -951,13 +1201,22 @@ class _DiffView(QWidget):
         if not self._hunk_controls:
             return
         visible_rows = set()
-        offset = self.original.viewport().geometry().top()
-        for row, top, height in self.original.visible_lines():
-            controls = self._hunk_controls.get(row)
-            if controls is not None:
-                controls.move(0, top + offset + (height - controls.height()) // 2)
-                controls.show()
-                visible_rows.add(row)
+        if not self.has_unsaved_edit:
+            viewport = self.original.viewport()
+            height = self.original._line_height
+            offset = (
+                round(self.original.document().documentMargin())
+                - self.original.verticalScrollBar().value()
+            )
+            for row in range(
+                max(0, -offset // height), (viewport.height() - offset) // height + 1
+            ):
+                controls = self._hunk_controls.get(row)
+                if controls is not None:
+                    top = offset + row * height + viewport.geometry().top()
+                    controls.move(0, top + (height - controls.height()) // 2)
+                    controls.show()
+                    visible_rows.add(row)
         for row in self._visible_hunk_rows - visible_rows:
             self._hunk_controls[row].hide()
         self._visible_hunk_rows = visible_rows

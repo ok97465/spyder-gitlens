@@ -5,6 +5,7 @@ import os
 import subprocess
 import unittest
 from codecs import BOM_UTF8
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QTextCursor
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QApplication, QPushButton, QToolButton
+from qtpy.QtWidgets import QApplication, QPushButton, QTextEdit, QToolButton
 
 # Local imports
 from spyder_gitlens.git import (
@@ -27,8 +28,14 @@ from spyder_gitlens.git import (
     read_status,
     worktree_comparison,
 )
-from spyder_gitlens.widgets import SourceDiffWidget
+from spyder_gitlens.widgets import SourceDiffWidget, _DiffEditor
 from spyder_gitlens.worktree_edit import read_worktree_text
+
+
+def marked_rows(editor: _DiffEditor) -> set[int]:
+    return {
+        row for row in range(editor.document().blockCount()) if editor.is_changed(row)
+    }
 
 
 class DiffEditTests(unittest.TestCase):
@@ -57,6 +64,30 @@ class DiffEditTests(unittest.TestCase):
         self.git(root, "config", "commit.gpgSign", "false")
         self.git(root, "config", "core.hooksPath", str(root / "no-hooks"))
         return root
+
+    def wait_for(self, condition: Callable[[], bool]) -> None:
+        for _ in range(100):
+            if condition():
+                return
+            QTest.qWait(20)
+        self.assertTrue(condition())
+
+    def show_worktree_diff(self, original: str, working: str) -> Path:
+        root = self.new_repository()
+        path = root / "sample.py"
+        path.write_text(original, encoding="utf-8")
+        self.git(root, "add", "--", path.name)
+        commit(root, "Initial commit")
+        path.write_text(working, encoding="utf-8")
+        comparison = worktree_comparison(
+            root, "unstaged", read_status(root).unstaged[0]
+        )
+        self.pane.worktree.set_diff(
+            path.name, comparison, path=path.name, worktree_text=working
+        )
+        self.pane.show()
+        self.app.processEvents()
+        return path
 
     def test_current_worktree_pane_edits_and_saves_only_real_file_text(self) -> None:
         root = self.new_repository()
@@ -218,6 +249,108 @@ class DiffEditTests(unittest.TestCase):
         editor.undo()
         self.assertEqual(editor.toPlainText(), text)
         self.assertFalse(widget.has_unsaved_edit)
+
+    def test_draft_recompares_both_sides_without_saving_or_changing_undo(self) -> None:
+        staged = "first = 1\nsecond = 2\nthird = 3\nfourth = 4\nfifth = 5\n"
+        working = staged.replace("third = 3", "third = 30")
+        path = self.show_worktree_diff(staged, working)
+        view = self.pane.worktree
+        editor = view.current
+        self.assertEqual(marked_rows(editor), {2})
+        self.assertEqual(marked_rows(view.original), {2})
+
+        def wait_for_marks(left: set[int], right: set[int]) -> None:
+            self.wait_for(
+                lambda: marked_rows(view.original) == left
+                and marked_rows(editor) == right
+            )
+
+        editor.moveCursor(QTextCursor.Start)
+        editor.insertPlainText("# draft\n")
+        self.assertEqual(marked_rows(editor), {3})
+        self.assertEqual(marked_rows(view.original), {2})
+        cursor = editor.textCursor()
+        draft_position = cursor.position()
+        wait_for_marks({2}, {0, 3})
+        self.assertEqual(editor.textCursor().position(), draft_position)
+        original_third = view.original.document().findBlockByNumber(2)
+        current_third = editor.document().findBlockByNumber(3)
+        self.assertEqual(
+            view.original.cursorRect(QTextCursor(original_third)).top(),
+            editor.cursorRect(QTextCursor(current_third)).top(),
+        )
+
+        cursor = QTextCursor(editor.document().findBlockByNumber(4))
+        cursor.select(QTextCursor.BlockUnderCursor)
+        cursor.removeSelectedText()
+        wait_for_marks({2, 3}, {0, 3})
+        self.assertEqual(path.read_text(encoding="utf-8"), working)
+
+        editor.undo()
+        wait_for_marks({2}, {0, 3})
+        editor.undo()
+        self.assertFalse(view.has_unsaved_edit)
+        self.assertEqual(editor.toPlainText(), working)
+        self.assertEqual(marked_rows(editor), {2})
+        self.assertEqual(marked_rows(view.original), {2})
+        editor.redo()
+        wait_for_marks({2}, {0, 3})
+        editor.redo()
+        wait_for_marks({2, 3}, {0, 3})
+
+    def test_live_diff_aligns_a_line_restored_in_a_draft(self) -> None:
+        original = "first\nsecond\nremoved\nfourth\nfifth\n"
+        working = original.replace("removed\n", "")
+        path = self.show_worktree_diff(original, working)
+        view = self.pane.worktree
+
+        editor = view.current
+        cursor = QTextCursor(editor.document().findBlockByNumber(2))
+        cursor.insertText("removed\n")
+
+        def row_top(edit: QTextEdit, row: int) -> int:
+            return edit.cursorRect(
+                QTextCursor(edit.document().findBlockByNumber(row))
+            ).top()
+
+        def restored_lines_align() -> bool:
+            return all(
+                row_top(view.original, row) == row_top(editor, row) for row in range(5)
+            )
+
+        self.wait_for(restored_lines_align)
+        self.assertEqual(marked_rows(view.original), set())
+        self.assertEqual(marked_rows(editor), set())
+        self.assertEqual(path.read_text(encoding="utf-8"), working)
+
+        editor.undo()
+        self.assertEqual(editor.toPlainText(), working)
+        self.assertEqual(marked_rows(view.original), {2})
+        self.assertEqual(row_top(view.original, 3), row_top(editor, 2))
+        editor.redo()
+        self.wait_for(restored_lines_align)
+
+    def test_live_diff_keeps_original_scrollable_after_a_long_deletion(self) -> None:
+        original = "".join(f"line {line}\n" for line in range(80))
+        working = original.replace("line 0", "working", 1)
+        self.show_worktree_diff(original, working)
+        view = self.pane.worktree
+        original_scroll = view.original.verticalScrollBar()
+        self.assertFalse(original_scroll.isVisible())
+
+        editor = view.current
+        cursor = QTextCursor(editor.document().findBlockByNumber(2))
+        cursor.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
+        cursor.removeSelectedText()
+        self.wait_for(original_scroll.isVisible)
+        original_scroll.setValue(original_scroll.maximum())
+        self.assertGreater(original_scroll.value(), 0)
+        self.assertEqual(editor.verticalScrollBar().value(), 0)
+        self.assertIn(79, marked_rows(view.original))
+
+        editor.undo()
+        self.assertFalse(original_scroll.isVisible())
+        self.assertEqual(marked_rows(view.original), {0})
 
     def test_comparison_scrolls_when_the_working_file_has_no_matching_lines(
         self,

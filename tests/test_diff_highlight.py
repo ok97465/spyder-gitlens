@@ -3,6 +3,9 @@
 # Standard library imports
 import os
 import unittest
+from collections.abc import Callable
+from concurrent.futures import Future
+from unittest.mock import patch
 
 # Third party imports
 from qtpy.QtGui import QColor, QImage, QPalette, QTextCursor
@@ -13,7 +16,7 @@ from spyder.utils.theme_manager import THEME_MANAGER
 
 # Local imports
 from spyder_gitlens.diff_colors import blend, contrast_ratio
-from spyder_gitlens.diff_highlight import DiffHighlight
+from spyder_gitlens.diff_highlight import DiffHighlight, _lexer_executor
 from spyder_gitlens.widgets import _DiffEditor
 
 
@@ -32,6 +35,13 @@ class DiffHighlightTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
         cls.dark = THEME_MANAGER.get_color_scheme("spyder_themes.spyder/dark")
         cls.light = THEME_MANAGER.get_color_scheme("spyder_themes.spyder/light")
+
+    def wait_for(self, condition: Callable[[], bool]) -> None:
+        for _ in range(100):
+            if condition():
+                return
+            QTest.qWait(20)
+        self.assertTrue(condition())
 
     def test_theme_colors_and_multiline_source_across_padding(self) -> None:
         editor = QTextEdit()
@@ -62,15 +72,63 @@ class DiffHighlightTests(unittest.TestCase):
         keyword = QColor(self.dark["keyword"][0]).name()
         comment = QColor(self.dark["comment"][0]).name()
 
+        self.wait_for(lambda: (0, 8, keyword) in formats(editor, 2))
         self.assertIn((0, 5, comment), formats(editor, 1))
-        self.assertIn((0, 8, keyword), formats(editor, 2))
 
         cursor = QTextCursor(editor.document())
         cursor.insertText("let value = 1;")
-        QTest.qWait(250)
 
-        self.assertIn((0, 3, keyword), formats(editor, 0))
+        self.wait_for(lambda: (0, 3, keyword) in formats(editor, 0))
         self.assertIn((0, 8, keyword), formats(editor, 2))
+
+    def test_generic_lexer_discards_formats_from_an_older_source(self) -> None:
+        editor = QTextEdit()
+        editor.setPlainText("return 1;")
+        older = Future()
+        older.set_running_or_notify_cancel()
+        newest = Future()
+        with patch(
+            "spyder_gitlens.diff_highlight._lexer_executor.submit",
+            side_effect=(older, newest),
+        ) as submit:
+            highlight = DiffHighlight(editor, "sample.js", self.dark)
+            self.addCleanup(highlight.close)
+            submit.assert_not_called()
+            self.wait_for(lambda: submit.call_count == 1)
+
+            editor.setPlainText("const value = 1;")
+            self.wait_for(lambda: submit.call_count == 2)
+            older.set_result([[(0, 6, "keyword")]])
+            keyword = QColor(self.dark["keyword"][0]).name()
+            QTest.qWait(50)
+            self.assertNotIn((0, 6, keyword), formats(editor, 0))
+
+            newest.set_result([[(0, 5, "keyword")]])
+            self.wait_for(lambda: (0, 5, keyword) in formats(editor, 0))
+
+    def test_generic_lexer_ignores_spacing_but_tracks_same_length_edits(self) -> None:
+        editor = QTextEdit()
+        editor.setPlainText("return 1;")
+        highlight = DiffHighlight(editor, "sample.js", self.dark)
+        self.addCleanup(highlight.close)
+        keyword = QColor(self.dark["keyword"][0]).name()
+        self.wait_for(lambda: (0, 6, keyword) in formats(editor, 0))
+
+        with patch(
+            "spyder_gitlens.diff_highlight._lexer_executor.submit",
+            wraps=_lexer_executor.submit,
+        ) as submit:
+            cursor = QTextCursor(editor.document())
+            spacing = cursor.blockFormat()
+            spacing.setTopMargin(24)
+            cursor.setBlockFormat(spacing)
+            QTest.qWait(250)
+            submit.assert_not_called()
+
+            cursor.select(QTextCursor.WordUnderCursor)
+            cursor.insertText("typeof")
+            self.wait_for(lambda: submit.call_count == 1)
+            self.assertEqual(submit.call_args.args[-2], "typeof 1;")
 
     def test_changed_rows_follow_a_custom_scheme_over_the_application_style(
         self,
@@ -123,7 +181,8 @@ class DiffHighlightTests(unittest.TestCase):
                 ),
                 4.5,
             )
-        self.assertEqual(editor.changed_rows, {0})
+        self.assertTrue(editor.is_changed(0))
+        self.assertFalse(editor.is_changed(1))
         self.assertEqual(editor.change_marker, "+")
 
         editor.set_color_scheme(self.light)
@@ -133,6 +192,7 @@ class DiffHighlightTests(unittest.TestCase):
             fill_at(recolored, 0),
             blend(QColor(self.light["background"]), addition, 0.45),
         )
-        self.assertEqual(editor.changed_rows, {0})
+        self.assertTrue(editor.is_changed(0))
+        self.assertFalse(editor.is_changed(1))
         editor.clear_rows()
-        self.assertFalse(editor.changed_rows)
+        self.assertFalse(editor.is_changed(0))

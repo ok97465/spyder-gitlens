@@ -17,6 +17,7 @@ from spyder_gitlens.git import (
     commit,
     commit_comparison,
     commit_files,
+    draft_hunks,
     find_repository,
     read_blob_lines,
     read_history,
@@ -54,6 +55,54 @@ class GitTests(unittest.TestCase):
     def write(self, filename: str, content: str) -> None:
         (self.root / filename).write_text(content, encoding="utf-8")
 
+    def test_draft_hunks_use_line_offsets_for_separate_edits(self) -> None:
+        original = "start\nremove\nrepeat\nrepeat\nanchor\nin between\nlast"
+        draft = "start\nrepeat\nrepeat\nanchor\ninsert\nin between\nlast edit"
+
+        self.assertEqual(
+            draft_hunks(original, draft), ((1, 1, 1, 0), (5, 0, 4, 1), (6, 1, 6, 1))
+        )
+        self.assertEqual(draft_hunks(original, original + "\n"), ((6, 1, 6, 1),))
+        self.assertEqual(draft_hunks(original, original), ())
+
+    def test_draft_hunks_ignore_inherited_context_and_diff_order(
+        self,
+    ) -> None:
+        self.write("order", "*.py\n")
+        with patch.dict(
+            os.environ,
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "diff.orderFile",
+                "GIT_CONFIG_VALUE_0": "order",
+                "GIT_DIFF_OPTS": "--unified=3",
+            },
+        ):
+            self.assertEqual(
+                draft_hunks("first\noriginal\nlast\n", "first\ndraft\nlast\n"),
+                ((1, 1, 1, 1),),
+            )
+
+    @unittest.skipUnless(os.name == "posix", "Requires executable file modes")
+    def test_worktree_mode_change_keeps_the_text_comparison(self) -> None:
+        filename = "script.sh"
+        self.git("config", "core.filemode", "true")
+        self.write(filename, "echo unchanged\n")
+        path = self.root / filename
+        path.chmod(0o644)
+        self.git("add", "--", filename)
+        commit(self.root, "Initial commit")
+        path.chmod(0o755)
+
+        change = read_status(self.root).unstaged[0]
+        comparison = worktree_comparison(self.root, "unstaged", change)
+
+        self.assertEqual(
+            comparison.rows, (DiffRow("echo unchanged", "echo unchanged", 1, 1, None),)
+        )
+        self.assertEqual(comparison.hunks, ())
+        self.assertIn("new mode 100755", comparison.message)
+
     def test_unborn_repository_and_untracked_files(self) -> None:
         nested = self.root / "nested"
         nested.mkdir()
@@ -74,6 +123,7 @@ class GitTests(unittest.TestCase):
         self.assertEqual(
             text_comparison.rows, (DiffRow(None, "first line", None, 1, 0),)
         )
+        self.assertIs(text_comparison.original_ends_with_newline, False)
         binary_comparison = worktree_comparison(self.root, "untracked", binary)
         self.assertEqual(binary_comparison.rows, ())
         self.assertEqual(binary_comparison.hunks, ())
@@ -160,6 +210,30 @@ class GitTests(unittest.TestCase):
         self.assertEqual(comparison.rows, staged_diff.rows)
         self.assertFalse(comparison.hunks[0].can_stage)
         self.assertFalse(comparison.hunks[0].can_revert)
+
+    def test_worktree_comparison_reports_the_original_final_newline(self) -> None:
+        filename = "eof.txt"
+        change = Change(filename, "M")
+        self.write(filename, "first\nlast")
+        self.git("add", "--", filename)
+
+        unchanged = worktree_comparison(
+            self.root, "unstaged", change, include_unchanged=True
+        )
+        self.assertIs(unchanged.original_ends_with_newline, False)
+
+        self.write(filename, "changed first\nlast")
+        comparison = worktree_comparison(self.root, "unstaged", change)
+        self.assertIs(comparison.original_ends_with_newline, False)
+
+        self.write(filename, "first\nlast\n")
+        comparison = worktree_comparison(self.root, "unstaged", change)
+        self.assertIs(comparison.original_ends_with_newline, False)
+
+        self.git("add", "--", filename)
+        self.write(filename, "first\nlast")
+        comparison = worktree_comparison(self.root, "unstaged", change)
+        self.assertIs(comparison.original_ends_with_newline, True)
 
     def test_stash_pop_conflicts_compare_against_an_available_index_stage(self) -> None:
         deleted_here = "우리 쪽에서 삭제 [1].txt"

@@ -7,30 +7,40 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from itertools import batched, groupby, zip_longest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 ChangeGroup = Literal["staged", "unstaged", "untracked"]
 DiffAction = Literal["stage", "revert"]
+type DraftHunks = tuple[tuple[int, int, int, int], ...]
+
 # Porcelain conflict codes identify which stages exist for the path.
 _CONFLICT_STAGES = {"DD": 1, "AU": 2, "UD": 1, "UA": 3, "DU": 1, "AA": 2, "UU": 1}
 CONFLICT_CODES = frozenset(_CONFLICT_STAGES)
 _TREE_DIFF = ("diff-tree", "--root", "-r", "--no-commit-id")
-_COMPARISON_OPTIONS = (
+_PATCH_OPTIONS = (
     "--patch",
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",
+    "-O/dev/null",
+    "--output-indicator-new=+",
+    "--output-indicator-old=-",
+    "--output-indicator-context= ",
+)
+_COMPARISON_OPTIONS = (
+    *_PATCH_OPTIONS,
     "--find-renames",
     "--unified=1000000",
     "--full-index",
     "--src-prefix=a/",
     "--dst-prefix=b/",
-    "--output-indicator-new=+",
-    "--output-indicator-old=-",
-    "--output-indicator-context= ",
 )
 _HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _EDITABLE_INDEX_MODE = re.compile(rb"^index [\da-f]+\.\.[\da-f]+ 100(?:644|755)$")
+_MODE_ONLY_PATCH = re.compile(
+    rb"diff --git [^\n]+\nold mode 100(?:644|755)\nnew mode 100(?:644|755)\n"
+)
 _CONTEXT_LINES = 3
 
 
@@ -100,6 +110,7 @@ class DiffComparison:
     hunks: tuple[DiffHunk, ...]
     message: str = ""
     raw_patch: bytes = field(default=b"", repr=False)
+    original_ends_with_newline: bool | None = None
 
 
 def _git(
@@ -121,7 +132,8 @@ def _git(
         os.fspath(root),
         *args,
     ]
-    # Git hooks can pass repository paths to every child process.
+    # Inherited paths and GIT_DIFF_OPTS can override the requested repository
+    # and patch context, even if both were specified on the command line.
     environment = os.environ.copy()
     for name in (
         "GIT_DIR",
@@ -131,6 +143,7 @@ def _git(
         "GIT_INDEX_FILE",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_DIFF_OPTS",
     ):
         environment.pop(name, None)
     try:
@@ -428,6 +441,42 @@ def _hunk_offsets(header: re.Match[bytes]) -> tuple[int, int, int, int]:
     )
 
 
+def draft_hunks(original: str, current: str) -> DraftHunks:
+    """Compare a draft with its original and return the changed line ranges.
+
+    Args:
+        original: Original text with LF line endings.
+        current: Unsaved text with LF line endings.
+
+    Returns:
+        The original offset and count followed by the current offset and count
+        for each changed range. Offsets start at zero.
+    """
+    if original == current:
+        return ()
+    try:
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "original").write_bytes(original.encode("utf-8"))
+            patch = _git(
+                directory,
+                "diff",
+                "--no-index",
+                *_PATCH_OPTIONS,
+                "--text",
+                "--unified=0",
+                "--inter-hunk-context=0",
+                "--",
+                "original",
+                "-",
+                allow_difference=True,
+                input_data=current.encode("utf-8"),
+            )
+    except OSError as error:
+        raise GitError(f"Could not prepare the draft comparison: {error}") from error
+    return tuple(_hunk_offsets(header) for header in _HUNK_HEADER.finditer(patch))
+
+
 def _hunk_header(
     left_offset: int, left_count: int, right_offset: int, right_count: int
 ) -> bytes:
@@ -436,17 +485,6 @@ def _hunk_header(
     return f"@@ -{left_start},{left_count} +{right_start},{right_count} @@\n".encode(
         "ascii"
     )
-
-
-def _patch_lines(lines: list[bytes]) -> list[bytes]:
-    records = []
-    for line in lines:
-        if line.startswith(b"\\"):
-            # Keep Git's no-final-newline marker with the line it describes.
-            records[-1] += line + b"\n"
-        else:
-            records.append((line or b" ") + b"\n")
-    return records
 
 
 def _change_ranges(lines: list[bytes]) -> list[tuple[int, int]]:
@@ -498,19 +536,29 @@ def _comparison_rows(
     patch_header = b"\n".join(metadata) + b"\n"
     rows = []
     hunks = []
+    original_has_lines = False
+    original_has_final_newline = True
     for section, (first, header) in enumerate(headers):
         last = headers[section + 1][0] if section + 1 < len(headers) else len(lines)
         left, _, right, _ = _hunk_offsets(header)
-        records = _patch_lines(lines[first + 1 : last])
-        ranges = _change_ranges(records)
+        records = []
         offsets = [(left, right)]
-        for record in records:
-            left += record[:1] != b"+"
-            right += record[:1] != b"-"
+        for line in lines[first + 1 : last]:
+            if line.startswith(b"\\"):
+                # The marker's text is localized. Retain it for git apply.
+                if not records[-1].startswith(b"+"):
+                    original_has_final_newline = False
+                records[-1] += line + b"\n"
+                continue
+            record = (line or b" ") + b"\n"
+            records.append(record)
+            left += not record.startswith(b"+")
+            right += not record.startswith(b"-")
             offsets.append((left, right))
+        original_has_lines = original_has_lines or left > 0
 
         hunk_starts = {}
-        for start, end in ranges:
+        for start, end in _change_ranges(records):
             hunk_starts[start] = len(hunks)
             hunk_patch = b""
             if can_stage or can_revert:
@@ -555,21 +603,31 @@ def _comparison_rows(
                     )
                 )
 
-    return DiffComparison(tuple(rows), tuple(hunks), raw_patch=patch)
+    return DiffComparison(
+        tuple(rows),
+        tuple(hunks),
+        raw_patch=patch,
+        original_ends_with_newline=original_has_lines and original_has_final_newline,
+    )
+
+
+def _read_blob_text(
+    root: Path, path: str, revision: str | None = None, *, index_stage: int = 0
+) -> str | None:
+    object_name = f":{index_stage}:{path}" if revision is None else f"{revision}:{path}"
+    contents = _git(root, "cat-file", "blob", "--", object_name)
+    # Git's default binary check looks for a NUL in the first 8000 bytes.
+    if b"\0" in contents[:8000]:
+        return None
+    return contents.decode("utf-8", errors="replace")
 
 
 def read_blob_lines(
     root: Path, path: str, revision: str | None = None, *, index_stage: int = 0
 ) -> tuple[str, ...] | None:
     """Read a Git blob as numbered-view lines, using the index by default."""
-    object_name = f":{index_stage}:{path}" if revision is None else f"{revision}:{path}"
-    contents = _git(root, "cat-file", "blob", "--", object_name)
-    # Git's default binary check looks for a NUL in the first 8000 bytes.
-    if b"\0" in contents[:8000]:
-        return None
-    return tuple(
-        contents.decode("utf-8", errors="replace").removesuffix("\n").split("\n")
-    )
+    text = _read_blob_text(root, path, revision, index_stage=index_stage)
+    return tuple(text.removesuffix("\n").split("\n")) if text is not None else None
 
 
 def _unchanged_comparison(
@@ -580,16 +638,18 @@ def _unchanged_comparison(
     index_stage: int = 0,
     patch: bytes = b"",
 ) -> DiffComparison:
-    lines = read_blob_lines(root, path, revision, index_stage=index_stage)
-    if lines is None:
+    text = _read_blob_text(root, path, revision, index_stage=index_stage)
+    if text is None:
         return DiffComparison(
             (), (), "This binary file cannot be displayed as text.", patch
         )
     rows = tuple(
         DiffRow(line, line, number, number, None)
-        for number, line in enumerate(lines, start=1)
+        for number, line in enumerate(text.removesuffix("\n").split("\n"), start=1)
     )
-    return DiffComparison(rows, (), raw_patch=patch)
+    return DiffComparison(
+        rows, (), raw_patch=patch, original_ends_with_newline=text.endswith("\n")
+    )
 
 
 def _conflict_comparison(root: Path, change: Change) -> DiffComparison:
@@ -626,6 +686,11 @@ def worktree_comparison(
     if change.old_path is not None and b"\nsimilarity index 100%\n" in patch:
         path = change.old_path if group == "unstaged" else change.path
         return _unchanged_comparison(root, path, patch=patch)
+    if group == "unstaged" and change.code == "M" and _MODE_ONLY_PATCH.fullmatch(patch):
+        comparison = _unchanged_comparison(root, change.path, patch=patch)
+        return replace(
+            comparison, message=patch.decode("utf-8", errors="replace").strip()
+        )
     if (
         include_unchanged
         and not patch
