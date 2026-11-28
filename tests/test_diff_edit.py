@@ -89,6 +89,22 @@ class DiffEditTests(unittest.TestCase):
         self.app.processEvents()
         return path
 
+    def test_pane_options_are_accessible_while_editing_worktree(self) -> None:
+        self.pane._setup()
+        self.pane.render_toolbars()
+        self.show_worktree_diff("value = 1\n", "value = 2\n")
+        worktree = self.pane.worktree
+        worktree.current.moveCursor(QTextCursor.End)
+        QTest.keyClicks(worktree.current, "# draft")
+
+        options = self.pane.get_options_menu_button()
+        cancel = worktree._cancel_button
+        for button in (options, cancel):
+            self.assertTrue(button.isVisible())
+            self.assertTrue(button.isEnabled())
+            center = button.mapTo(self.pane, button.rect().center())
+            self.assertIs(self.pane.childAt(center), button)
+
     def test_current_worktree_pane_edits_and_saves_only_real_file_text(self) -> None:
         root = self.new_repository()
         filename = "sample.py"

@@ -1240,9 +1240,10 @@ class SourceDiffWidget(PluginMainWidget):
         self._return_button = QPushButton(_("Back to Working Draft"), self)
         self._return_button.clicked.connect(self.sig_return_to_draft)
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout()
         layout.addWidget(self._return_button, alignment=Qt.AlignRight)
         layout.addWidget(self._views, 1)
+        self.setLayout(layout)
 
         self.worktree.sig_can_save_edit.connect(self._update_view_actions)
         self._views.currentChanged.connect(self._update_view_actions)
