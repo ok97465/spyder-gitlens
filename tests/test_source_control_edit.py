@@ -10,10 +10,10 @@ from time import monotonic
 from unittest.mock import patch
 
 # Third party imports
-from qtpy.QtCore import QCoreApplication, QEvent
-from qtpy.QtGui import QImage, QTextCursor
+from qtpy.QtCore import QCoreApplication, QEvent, Qt
+from qtpy.QtGui import QImage, QKeySequence, QTextCursor
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QApplication, QMainWindow, QMessageBox
+from qtpy.QtWidgets import QApplication, QLabel, QLineEdit, QMainWindow, QMessageBox
 
 # Local imports
 from spyder_gitlens import git
@@ -38,7 +38,7 @@ class SourceControlEditTests(unittest.TestCase):
         self._git("config", "commit.gpgSign", "false")
         self._git("config", "core.hooksPath", str(self.root / "no-hooks"))
 
-        main = QMainWindow()
+        main = self.main = QMainWindow()
         self.addCleanup(QCoreApplication.sendPostedEvents, main, QEvent.DeferredDelete)
         self.addCleanup(main.deleteLater)
         self.source = SourceControl(main, None)
@@ -168,6 +168,149 @@ class SourceControlEditTests(unittest.TestCase):
         self.assertEqual(editor.toPlainText(), "value = 3\n")
         self.assertFalse(working_tab.has_unsaved_edit)
 
+    def test_select_all_leaves_vim_visual_mode_and_keeps_the_native_selection(
+        self,
+    ) -> None:
+        path = self.root / "sample.py"
+        path.write_text("old first\nlast\n", encoding="utf-8")
+        self._git("add", "--", path.name)
+        self._git("commit", "-m", "Initial commit")
+        working = "new first\nlast\n"
+        path.write_text(working, encoding="utf-8")
+        self.view.set_vim_enabled(True)
+        self._open_repository()
+
+        self.changes.setCurrentItem(self.changes.topLevelItem(0).child(0))
+        self._wait_for_jobs()
+        tab = self.view.current_view
+        editor = tab.current
+        mode = next(
+            label
+            for label in tab.findChildren(QLabel)
+            if label.accessibleName() == "Vim mode"
+        )
+        self.view.show()
+        self.view.activateWindow()
+        editor.setFocus()
+        self.app.processEvents()
+
+        for action in ("menu", "shortcut"):
+            with self.subTest(action=action):
+                QTest.keyClick(editor, Qt.Key_Escape)
+                editor.moveCursor(QTextCursor.Start)
+                QTest.keyClicks(editor, "v2l")
+                self.assertEqual(mode.text(), "VISUAL")
+                self.assertEqual(editor.textCursor().selectedText(), "new")
+
+                if action == "menu":
+                    self.diff.select_all()
+                else:
+                    QTest.keySequence(editor, QKeySequence(QKeySequence.SelectAll))
+
+                self.assertEqual(mode.text(), "NORMAL")
+                self.assertEqual(
+                    editor.textCursor().selectedText().replace("\u2029", "\n"), working
+                )
+                self.assertFalse(tab.has_unsaved_edit)
+
+    def test_vim_write_and_write_quit_save_the_originating_tab(self) -> None:
+        self._open_vim_repository("first.py", "second.py")
+        changes = self.changes.topLevelItem(0)
+        self.changes.setCurrentItem(changes.child(1))
+        self._wait_for_jobs()
+        second = self.view.current_view
+        second.current.moveCursor(QTextCursor.End)
+        second.current.insertPlainText("# second draft\n")
+
+        self.changes.setCurrentItem(changes.child(0))
+        self._wait_for_jobs()
+        first = self.view.current_view
+        first.current.moveCursor(QTextCursor.End)
+        first.current.insertPlainText("# saved\n")
+        self._enter_vim_command("w")
+        self._wait_for_jobs()
+        self.assertIs(self.view.current_view, first)
+        self.assertFalse(first.has_unsaved_edit)
+        path = self.root / "first.py"
+        self.assertEqual(path.read_text(encoding="utf-8"), "value = 2\n# saved\n")
+
+        first.current.moveCursor(QTextCursor.End)
+        first.current.insertPlainText("# saved before closing\n")
+        self._enter_vim_command("wq")
+        self.view.tabs.setCurrentWidget(second)
+        self._wait_for_jobs()
+        self.assertEqual(self.view.tabs.count(), 1)
+        self.assertIs(self.view.current_view, second)
+        self.assertTrue(second.has_unsaved_edit)
+        self.assertEqual(second.current.raw_text(), "value = 2\n# second draft\n")
+        self.assertEqual(
+            (self.root / "second.py").read_text(encoding="utf-8"), "value = 2\n"
+        )
+        self.assertEqual(
+            path.read_text(encoding="utf-8"),
+            "value = 2\n# saved\n# saved before closing\n",
+        )
+
+    def test_vim_quit_protects_dirty_drafts_unless_forced(self) -> None:
+        self._open_vim_repository("sample.py")
+        change = self.changes.topLevelItem(0).child(0)
+        self.changes.setCurrentItem(change)
+        self._wait_for_jobs()
+        tab = self.view.current_view
+        editor = tab.current
+        editor.moveCursor(QTextCursor.End)
+        editor.insertPlainText("# draft\n")
+
+        with patch.object(QMessageBox, "exec", return_value=QMessageBox.Cancel) as warn:
+            self._enter_vim_command("q!", Qt.Key_Escape)
+            self.assertIs(self.app.focusWidget(), editor)
+            self.assertIs(self.view.current_view, tab)
+
+            self._enter_vim_command("q")
+            self.assertIs(self.view.current_view, tab)
+            self.assertTrue(tab.has_unsaved_edit)
+            self.assertEqual(editor.raw_text(), "value = 2\n# draft\n")
+            status = next(
+                label
+                for label in editor.vim_bar.findChildren(QLabel)
+                if label.accessibleName() == "Vim status"
+            )
+            self.assertTrue(status.isVisible())
+            self.assertIn(":q!", status.text())
+
+            self._enter_vim_command("q!")
+            self.assertEqual(self.view.tabs.count(), 0)
+            warn.assert_not_called()
+
+        self.assertEqual(
+            (self.root / "sample.py").read_text(encoding="utf-8"), "value = 2\n"
+        )
+        self.changes.setCurrentItem(change)
+        self._wait_for_jobs()
+        self.assertFalse(self.view.current_view.has_unsaved_edit)
+        self._enter_vim_command("q")
+        self.assertEqual(self.view.tabs.count(), 0)
+
+    def test_vim_write_quit_keeps_the_draft_open_after_a_save_conflict(self) -> None:
+        self._open_vim_repository("sample.py")
+        self.changes.setCurrentItem(self.changes.topLevelItem(0).child(0))
+        self._wait_for_jobs()
+        tab = self.view.current_view
+        editor = tab.current
+        editor.moveCursor(QTextCursor.End)
+        editor.insertPlainText("# draft\n")
+        path = self.root / "sample.py"
+        path.write_text("external update\n", encoding="utf-8")
+
+        self._enter_vim_command("wq")
+        self._wait_for_jobs()
+
+        self.assertIs(self.view.current_view, tab)
+        self.assertTrue(tab.has_unsaved_edit)
+        self.assertEqual(editor.raw_text(), "value = 2\n# draft\n")
+        self.assertEqual(path.read_text(encoding="utf-8"), "external update\n")
+        self.assertIn("The file changed since editing started", tab._edit_error.text())
+
     def test_switching_tabs_updates_the_selected_file(self) -> None:
         first = self.root / "first.py"
         second = self.root / "second.py"
@@ -275,6 +418,33 @@ class SourceControlEditTests(unittest.TestCase):
     def _open_repository(self) -> None:
         self.source._open_repository(str(self.root), follows_project=False)
         self._wait_for_jobs()
+
+    def _open_vim_repository(self, *filenames: str) -> None:
+        for name in filenames:
+            (self.root / name).write_text("value = 1\n", encoding="utf-8")
+        self._git("add", "--", *filenames)
+        self._git("commit", "-m", "Initial commit")
+        for name in filenames:
+            (self.root / name).write_text("value = 2\n", encoding="utf-8")
+        self.view.set_vim_enabled(True)
+        self._open_repository()
+        self.main.setCentralWidget(self.view)
+        self.main.show()
+        self.main.activateWindow()
+        self.addCleanup(self.main.close)
+        self.app.processEvents()
+
+    def _enter_vim_command(self, command: str, key: Qt.Key = Qt.Key_Return) -> None:
+        editor = self.view.current_view.current
+        editor.setFocus()
+        QTest.keyClicks(editor, ":")
+        prompt = self.app.focusWidget()
+        self.assertIsInstance(prompt, QLineEdit)
+        self.assertEqual(prompt.accessibleName(), "Vim command")
+        self.assertEqual(prompt.text(), ":")
+        QTest.keyClicks(prompt, command)
+        self.assertEqual(prompt.text(), f":{command}")
+        QTest.keyClick(prompt, key)
 
     def _wait_for_jobs(self) -> None:
         deadline = monotonic() + 5

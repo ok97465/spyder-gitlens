@@ -606,7 +606,13 @@ class SourceControl(SpyderDockablePlugin):
             view.sig_stage_hunk.connect(partial(self._apply_hunk, view, action="stage"))
             view.sig_edit_modified.connect(partial(self._diff_edit_modified, view))
             view.sig_save_edit.connect(partial(self._save_diff_edit, view))
+            view.sig_save_and_close_edit.connect(
+                partial(self._save_diff_edit, view, close_after_save=True)
+            )
             view.sig_cancel_edit.connect(partial(self._cancel_diff_edit, view))
+            view.sig_close_edit.connect(
+                partial(self._request_close_diff_tab, view, discard=True)
+            )
 
         tab = self._worktree_tabs[view]
         tab.focus_editor = focus_editor
@@ -985,7 +991,9 @@ class SourceControl(SpyderDockablePlugin):
             if index is not None:
                 yield stack, index
 
-    def _save_diff_edit(self, view: _DiffView, text: str) -> None:
+    def _save_diff_edit(
+        self, view: _DiffView, text: str, *, close_after_save: bool = False
+    ) -> None:
         tab = self._worktree_tabs[view]
         file = tab.file
         if file is None or self._repository_busy:
@@ -995,13 +1003,14 @@ class SourceControl(SpyderDockablePlugin):
 
         def saved(_result: None) -> None:
             self._saving_view = None
-            view.finish_edit()
-            view.set_saving(False)
-            tab.stale = True
+            if close_after_save or self._root != tab.root:
+                self._close_diff_tab(view)
+            else:
+                view.finish_edit()
+                view.set_saving(False)
+                tab.stale = True
             if self._root == tab.root:
                 self._refresh_repository()
-            else:
-                self._close_diff_tab(view)
             for stack, index in self._open_editor_files(file.path):
                 if not stack.data[index].editor.document().isModified():
                     try:
@@ -1038,10 +1047,12 @@ class SourceControl(SpyderDockablePlugin):
         dialog.setDefaultButton(QMessageBox.Cancel)
         return dialog.exec() == QMessageBox.Discard
 
-    def _request_close_diff_tab(self, view: _DiffView) -> None:
+    def _request_close_diff_tab(
+        self, view: _DiffView, *, discard: bool = False
+    ) -> None:
         if view is self._saving_view:
             return
-        if self._confirm_discard_edits(view):
+        if discard or self._confirm_discard_edits(view):
             self._close_diff_tab(view)
 
     def _close_diff_tab(self, view: _DiffView) -> None:

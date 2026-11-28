@@ -1,11 +1,10 @@
 """Expose Git diffs and working file edits as a Spyder pane."""
 
 # Standard library imports
-from collections.abc import Callable
+from importlib.metadata import PackageNotFoundError, version
 
 # Third party imports
 from qtpy.QtGui import QIcon
-from qtpy.QtWidgets import QTextEdit
 from spyder.api.config.decorators import on_conf_change
 from spyder.api.plugin_registration.decorators import (
     on_plugin_available,
@@ -53,6 +52,12 @@ class SourceDiff(SpyderDockablePlugin):
         return cls.create_icon("files")
 
     def on_initialize(self) -> None:
+        try:
+            version("spyder-okvim")
+        except PackageNotFoundError:
+            pass
+        else:
+            self.get_widget().set_vim_enabled(True)
         self.update_font()
 
     @on_plugin_available(plugin=Plugins.Application)
@@ -92,28 +97,28 @@ class SourceDiff(SpyderDockablePlugin):
         """Save the working file using Spyder's File menu or its shortcut."""
         self.get_widget().save_edit()
 
-    def _edit(self, action: Callable[[QTextEdit], None], *, writable: bool) -> None:
+    def _edit(self, method: str, *, requires_writable: bool = True) -> None:
         editor = self.get_widget().focused_text_view()
-        if editor is not None and (not writable or not editor.isReadOnly()):
-            action(editor)
+        if editor is not None and (not requires_writable or not editor.isReadOnly()):
+            getattr(editor, method)()
 
     def undo(self) -> None:
-        self._edit(QTextEdit.undo, writable=True)
+        self._edit("undo")
 
     def redo(self) -> None:
-        self._edit(QTextEdit.redo, writable=True)
+        self._edit("redo")
 
     def cut(self) -> None:
-        self._edit(QTextEdit.cut, writable=True)
+        self._edit("cut")
 
     def copy(self) -> None:
-        self._edit(QTextEdit.copy, writable=False)
+        self._edit("copy", requires_writable=False)
 
     def paste(self) -> None:
-        self._edit(QTextEdit.paste, writable=True)
+        self._edit("paste")
 
     def select_all(self) -> None:
-        self._edit(QTextEdit.selectAll, writable=False)
+        self._edit("selectAll", requires_writable=False)
 
     def update_font(self) -> None:
         # Appearance also calls this hook when editing the active syntax scheme.

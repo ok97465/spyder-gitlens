@@ -5,23 +5,25 @@ from __future__ import annotations
 # Standard library imports
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from html import escape
-from itertools import pairwise, zip_longest
+from itertools import groupby, pairwise, zip_longest
 from operator import itemgetter
 from typing import TYPE_CHECKING, Literal, cast
 
 # Third party imports
-from qtpy.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from qtpy.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from qtpy.QtGui import (
     QColor,
     QFont,
     QImage,
+    QInputMethodEvent,
     QPainter,
     QPalette,
     QTextBlockFormat,
+    QTextCharFormat,
     QTextCursor,
     QTextFormat,
 )
@@ -30,6 +32,7 @@ from qtpy.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -49,13 +52,29 @@ from spyder.widgets.tabs import BaseTabs
 from spyder_gitlens.diff_colors import contrast_ratio, readable_foreground
 from spyder_gitlens.diff_highlight import DiffHighlight
 from spyder_gitlens.git import CONFLICT_CODES, DraftHunks, GitError, draft_hunks
+from spyder_gitlens.vim_keys import VimKeys, VimRegister
+from spyder_gitlens.vim_search import Match, VimSearch, VimSearchPattern
+
+try:
+    # Third party imports
+    from spyder_okvim.utils.key_helpers import latin_command_key
+except ImportError:
+    latin_command_key = None
 
 if TYPE_CHECKING:
     # Standard library imports
     from collections.abc import Iterator
 
     # Third party imports
-    from qtpy.QtGui import QKeyEvent, QPaintEvent, QResizeEvent, QWheelEvent
+    from qtpy.QtCore import QObject
+    from qtpy.QtGui import (
+        QFocusEvent,
+        QKeyEvent,
+        QMouseEvent,
+        QPaintEvent,
+        QResizeEvent,
+        QWheelEvent,
+    )
     from qtpy.QtWidgets import QScrollBar
     from spyder.api.plugins import SpyderPluginV2
 
@@ -228,10 +247,10 @@ class _DiffEditor(QTextEdit):
         self._editing = False
         self._line_height = 0
         self._number_gutter = _DiffLineNumbers(self)
-        self.setReadOnly(True)
         self.setAcceptRichText(False)
         self.setLineWrapMode(QTextEdit.NoWrap)
         self.setFont(SpyderFontsMixin.get_font(SpyderFontType.Monospace))
+        super().setReadOnly(True)
         # Reserve equal horizontal-scrollbar space when only one side has long lines.
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.verticalScrollBar().valueChanged.connect(self._position_numbers)
@@ -433,18 +452,20 @@ class _DiffEditor(QTextEdit):
         self.refresh_change_marks()
 
     def refresh_change_marks(self) -> None:
-        selections = []
+        self.setExtraSelections(list(self._visible_selections()))
+        self._number_gutter.update()
+
+    def _visible_selections(self) -> Iterator[QTextEdit.ExtraSelection]:
         if self._highlight is not None and self._change_ranges:
             for row, _, _ in self.visible_lines():
-                if not self.is_changed(row):
-                    continue
-                selection = QTextEdit.ExtraSelection()
-                selection.cursor = QTextCursor(self.document().findBlockByNumber(row))
-                selection.format.setBackground(self._highlight.changed_background)
-                selection.format.setProperty(QTextFormat.FullWidthSelection, True)
-                selections.append(selection)
-        self.setExtraSelections(selections)
-        self._number_gutter.update()
+                if self.is_changed(row):
+                    selection = QTextEdit.ExtraSelection()
+                    selection.cursor = QTextCursor(
+                        self.document().findBlockByNumber(row)
+                    )
+                    selection.format.setBackground(self._highlight.changed_background)
+                    selection.format.setProperty(QTextFormat.FullWidthSelection, True)
+                    yield selection
 
     def raw_text(self) -> str:
         """Return file text with Qt's paragraph separators restored to LF."""
@@ -569,6 +590,426 @@ class _DiffEditor(QTextEdit):
         self.sig_viewport_changed.emit()
 
 
+class _VimDiffEditor(_DiffEditor):
+    """Handle Vim keys, searches, and commands in a working-tree editor."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        register: VimRegister,
+        pattern: VimSearchPattern,
+        *,
+        diff_command: Callable[[str, int], None] | None = None,
+        ex_command: Callable[[str], str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._ex_command = ex_command
+        self.vim_bar = QWidget(parent)
+        self.vim_bar.hide()
+        self._mode_label = QLabel(self.vim_bar)
+        self._mode_label.setAccessibleName(_("Vim mode"))
+        self._search_input = QLineEdit(self.vim_bar)
+        self._search_input.setAccessibleName(_("Vim search"))
+        self._search_input.setPlaceholderText(_("Search with / or ?"))
+        self._search_input.setMaxLength(512)
+        self._command_input = QLineEdit(self.vim_bar)
+        self._command_input.setAccessibleName(_("Vim command"))
+        self._command_input.setMaxLength(512)
+        self._command_input.hide()
+        self._vim_status = QLabel(self.vim_bar)
+        self._vim_status.setAccessibleName(_("Vim status"))
+        self._vim_status.setTextFormat(Qt.PlainText)
+        self._vim_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._vim_status.hide()
+
+        layout = QHBoxLayout(self.vim_bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._mode_label)
+        layout.addWidget(self._search_input, 1)
+        layout.addWidget(self._command_input, 1)
+        layout.addWidget(self._vim_status, 1)
+
+        self._search = VimSearch(self, shared=pattern)
+        self._search_origin: tuple[QTextCursor, int, int] | None = None
+        self._search_count = 1
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._update_search)
+        self._yank: QTextCursor | None = None
+        self._yank_timer = QTimer(self)
+        self._yank_timer.setSingleShot(True)
+        self._yank_timer.timeout.connect(self._clear_yank)
+        self._vim = VimKeys(
+            self,
+            self._insert_indented_line,
+            self._set_vim_mode,
+            self._highlight_yank,
+            register=register,
+            repeat_search=self._repeat_search,
+            open_search=self._start_search,
+            open_command=self._start_command,
+            diff_command=diff_command,
+        )
+        self._search_input.installEventFilter(self)
+        self._search_input.textChanged.connect(self._queue_search)
+        self._search_input.returnPressed.connect(self._submit_search)
+        self._command_input.installEventFilter(self)
+        self._command_input.returnPressed.connect(self._submit_command)
+        self.textChanged.connect(self._on_text_changed)
+        self.cursorPositionChanged.connect(self._update_search_marks)
+
+    @property
+    def can_run_diff_command(self) -> bool:
+        """Return whether delayed Vim commands still belong to Normal mode."""
+        return not self.isReadOnly() and self._vim.mode == "NORMAL"
+
+    def obtain_diff(self, start: int, stop: int, text: str) -> None:
+        """Obtain original lines as an edit in the working draft."""
+        self._vim.obtain_diff(start, stop, text)
+
+    def setReadOnly(self, read_only: bool) -> None:
+        if self.isReadOnly() == read_only:
+            return
+        super().setReadOnly(read_only)
+        if read_only:
+            self.reset_vim_input()
+        else:
+            self._search_timer.start()
+        self.vim_bar.setVisible(not read_only)
+        self._update_vim_input(self._vim.mode)
+        self.refresh_change_marks()
+
+    def _set_vim_mode(self, mode: str) -> None:
+        label = "V-LINE" if mode == "VISUAL LINE" else mode
+        self._mode_label.setText(label)
+        self._mode_label.setAccessibleDescription(
+            _("Current Vim mode: {}").format(label)
+        )
+        self._update_vim_input(mode)
+
+    def _update_vim_input(self, mode: str) -> None:
+        read_only = self.isReadOnly()
+        if read_only or mode == "INSERT":
+            width = 1
+        elif mode == "NORMAL":
+            width = max(1, self.fontMetrics().horizontalAdvance("M"))
+        else:
+            # The Visual selection already includes the character under the caret.
+            width = 0
+        self.setCursorWidth(width)
+        ime_enabled = mode == "INSERT" and not read_only
+        if ime_enabled != self.testAttribute(Qt.WA_InputMethodEnabled):
+            self.setAttribute(Qt.WA_InputMethodEnabled, ime_enabled)
+            if self.hasFocus():
+                input_method = QApplication.inputMethod()
+                if not ime_enabled:
+                    input_method.reset()
+                    super().inputMethodEvent(QInputMethodEvent())
+                input_method.update(Qt.ImEnabled)
+
+    def reset_vim_input(self) -> None:
+        """Clear transient input before leaving this working-tree editor."""
+        self._cancel_search()
+        self._close_command()
+        self._vim.reset()
+        self._show_vim_status("")
+        self._yank_timer.stop()
+        self._clear_yank()
+
+    def refresh_vim_search(self) -> None:
+        """Show matches for the shared pattern when returning to this editor."""
+        if not self.isReadOnly():
+            self._search.refresh(position=self._vim.cursor().position())
+            self.refresh_change_marks()
+
+    def _start_command(self) -> None:
+        if self._ex_command is not None:
+            self._command_input.setText(":")
+            self._search_input.hide()
+            self._command_input.show()
+            self._command_input.setFocus(Qt.ShortcutFocusReason)
+            self._command_input.setCursorPosition(1)
+
+    def _close_command(self, *, focus_editor: bool = False) -> None:
+        self._command_input.clear()
+        self._command_input.hide()
+        self._search_input.show()
+        if focus_editor:
+            self.setFocus(Qt.ShortcutFocusReason)
+
+    def _submit_command(self) -> None:
+        QApplication.inputMethod().commit()
+        command = self._command_input.text().removeprefix(":").strip()
+        self._close_command(focus_editor=True)
+        if command and self._ex_command is not None:
+            if message := self._ex_command(command):
+                self._show_vim_status(message)
+
+    def _start_search(self, prefix: str, count: int) -> None:
+        self._search_count = count
+        self._search_input.setText(prefix)
+        self._search_input.setFocus(Qt.ShortcutFocusReason)
+        self._search_input.setCursorPosition(len(prefix))
+
+    def _queue_search(self, command: str) -> None:
+        if self.isReadOnly():
+            return
+        if not command.startswith(("/", "?")):
+            if self._search_origin is not None:
+                self._cancel_search(focus_editor=True)
+            return
+        if self._search_origin is None:
+            self._search_origin = (
+                self._vim.cursor(),
+                self.horizontalScrollBar().value(),
+                self.verticalScrollBar().value(),
+            )
+        self._search_timer.start()
+
+    def _update_search(self) -> None:
+        if self._search_origin is None:
+            self.refresh_vim_search()
+            return
+        command = self._search_input.text()
+        matched = self._search.preview(
+            command[1:],
+            backward=command[0] == "?",
+            position=self._search_origin[0].position(),
+            count=self._search_count,
+        )
+        if not matched:
+            self._restore_search_position()
+        self._show_search_result(matched)
+
+    def _restore_search_position(self) -> None:
+        if self._search_origin is not None:
+            cursor, horizontal, vertical = self._search_origin
+            self._vim.set_cursor(cursor)
+            self.horizontalScrollBar().setValue(horizontal)
+            self.verticalScrollBar().setValue(vertical)
+
+    def _close_search(self, focus_editor: bool) -> None:
+        self._search_timer.stop()
+        self._search_origin = None
+        self._search_count = 1
+        self._search_input.clear()
+        if focus_editor:
+            self.setFocus(Qt.ShortcutFocusReason)
+
+    def _cancel_search(self, *, focus_editor: bool = False) -> None:
+        if self._search_origin is not None:
+            self._search.restore()
+            self._restore_search_position()
+            self._show_search_result(False)
+        self._close_search(focus_editor)
+
+    def _submit_search(self) -> None:
+        QApplication.inputMethod().commit()
+        command = self._search_input.text()
+        if not command:
+            self._cancel_search(focus_editor=True)
+            return
+        if self._search_origin is None:
+            self._show_vim_status(_("Start a search with / or ?."))
+            return
+        matched = self._search.submit(
+            command[1:],
+            backward=command[0] == "?",
+            position=self._search_origin[0].position(),
+            count=self._search_count,
+        )
+        if not matched:
+            self._restore_search_position()
+        self._close_search(focus_editor=True)
+        self._show_search_result(matched)
+
+    def _repeat_search(self, reverse: bool, count: int) -> None:
+        self._show_search_result(
+            self._search.repeat(
+                reverse=reverse, count=count, position=self._vim.cursor().position()
+            )
+        )
+
+    def _show_search_result(self, matched: bool) -> None:
+        self._show_vim_status(self._search.message)
+        if matched and (match := self._search.match) is not None:
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(match[0])
+            self._vim.set_cursor(cursor)
+        self.refresh_change_marks()
+
+    def _show_vim_status(self, message: str) -> None:
+        if message != self._vim_status.text():
+            self._vim_status.setText(message)
+            self._vim_status.setToolTip(
+                f"<span>{escape(message)}</span>" if message else ""
+            )
+            self._vim_status.setVisible(bool(message))
+
+    def _highlight_yank(self, selection: QTextCursor) -> None:
+        section = "spyder_okvim"
+        if not CONF.get(section, "highlight_yank", default=True):
+            return
+        duration = CONF.get(section, "highlight_yank_duration", default=400)
+        try:
+            milliseconds = min(2**31 - 1, max(0, int(duration)))
+        except (TypeError, ValueError, OverflowError):
+            milliseconds = 400
+        self._yank = QTextCursor(selection)
+        self._yank_timer.start(milliseconds)
+        self.refresh_change_marks()
+
+    def _clear_yank(self) -> None:
+        if self._yank is not None:
+            self._yank = None
+            self.refresh_change_marks()
+
+    def _on_text_changed(self) -> None:
+        if not self.isReadOnly():
+            if self._search_origin is not None:
+                self._cancel_search()
+            self._vim.leave_visual_mode()
+            self._yank_timer.stop()
+            self._yank = None
+            self.refresh_change_marks()
+            self._search_timer.start()
+
+    def active_row(self) -> int:
+        return self._vim.cursor().blockNumber() if self._editing else -1
+
+    def _update_search_marks(self) -> None:
+        if not self.isReadOnly() and self._search.matches:
+            self.refresh_change_marks()
+
+    def _visible_selections(self) -> Iterator[QTextEdit.ExtraSelection]:
+        yield from super()._visible_selections()
+        if self.isReadOnly():
+            return
+        matches = self._search.matches
+        if not matches and self._yank is None:
+            return
+        palette = self.palette()
+        selected = QTextCharFormat()
+        selected.setBackground(palette.brush(QPalette.Highlight))
+        selected.setForeground(palette.brush(QPalette.HighlightedText))
+        if matches:
+            yield from self._search_selections(
+                matches, palette.color(QPalette.Base), selected
+            )
+        if self._yank is not None:
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = self._yank
+            selection.format = selected
+            yield selection
+
+    def _search_selections(
+        self, matches: tuple[Match, ...], base: QColor, selected: QTextCharFormat
+    ) -> Iterator[QTextEdit.ExtraSelection]:
+        top = self.cursorForPosition(QPoint()).block()
+        bottom = self.cursorForPosition(QPoint(0, self.viewport().height() - 1)).block()
+        first = bisect_left(matches, top.position(), key=itemgetter(0))
+        stop = bisect_left(
+            matches, bottom.position() + bottom.length(), key=itemgetter(0)
+        )
+        if first == stop:
+            return
+
+        changed = self._highlight.changed_background if self._highlight else base
+        background = readable_foreground(
+            QColor(SpyderPalette.COLOR_HIGHLIGHT_4), base, changed, minimum_contrast=1.5
+        )
+        normal_match = QTextCharFormat()
+        normal_match.setBackground(background)
+        normal_match.setForeground(
+            readable_foreground(QColor(SpyderPalette.COLOR_TEXT_1), background)
+        )
+        current_match = QTextCharFormat(selected)
+        current_match.setFontWeight(QFont.Bold)
+        current_match.setUnderlineStyle(QTextCharFormat.SingleUnderline)
+        caret = self._vim.cursor().position()
+        for start, end in matches[first:stop]:
+            if start != end:
+                selection = QTextEdit.ExtraSelection()
+                selection.cursor = QTextCursor(self.document())
+                selection.cursor.setPosition(start)
+                selection.cursor.setPosition(end, QTextCursor.KeepAnchor)
+                selection.format = (
+                    current_match if start <= caret < end else normal_match
+                )
+                yield selection
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        search = getattr(self, "_search_input", None)
+        command = getattr(self, "_command_input", None)
+        if watched is search or watched is command:
+            kind = event.type()
+            if kind == QEvent.ShortcutOverride and event.key() in (
+                Qt.Key_Escape,
+                Qt.Key_Return,
+                Qt.Key_Enter,
+            ):
+                event.accept()
+                return True
+            if kind == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                if watched is search:
+                    self._cancel_search(focus_editor=True)
+                else:
+                    self._close_command(focus_editor=True)
+                event.accept()
+                return True
+            if kind == QEvent.FocusOut and event.reason() != Qt.PopupFocusReason:
+                if watched is command and not command.isHidden():
+                    self._close_command()
+                elif watched is search and (
+                    self._search_origin is not None or search.text()
+                ):
+                    self._cancel_search()
+        return super().eventFilter(watched, event)
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.ShortcutOverride and self._vim.wants_shortcut(event):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self.isReadOnly():
+            self._show_vim_status("")
+            command = event
+            if latin_command_key is not None and not self._vim.in_insert_mode:
+                command = latin_command_key(event)
+            if self._vim.handle_key(command):
+                event.accept()
+                return
+            with self._vim.insert_edit(event):
+                super().keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
+
+    def inputMethodQuery(self, query: Qt.InputMethodQuery) -> object:
+        if query == Qt.ImEnabled:
+            return self._vim.in_insert_mode and not self.isReadOnly()
+        return super().inputMethodQuery(query)
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:
+        if self._vim.in_insert_mode and not self.isReadOnly():
+            with self._vim.insert_edit():
+                super().inputMethodEvent(event)
+        else:
+            event.accept()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        self._vim.clear_pending()
+        super().focusOutEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            self._vim.leave_visual_mode()
+            self._vim.clear_pending()
+        super().mousePressEvent(event)
+
+
 class _ImagePreview(QWidget):
     """Center an image at its natural size or fit it inside the available pane."""
 
@@ -604,9 +1045,18 @@ class _DiffView(QWidget):
     sig_edit_modified = Signal(bool)
     sig_can_save_edit = Signal(bool)
     sig_save_edit = Signal(str)
+    sig_save_and_close_edit = Signal(str)
     sig_cancel_edit = Signal()
+    sig_close_edit = Signal()
 
-    def __init__(self, parent: QWidget, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        parent: QWidget,
+        *,
+        read_only: bool = False,
+        vim_register: VimRegister | None = None,
+        vim_pattern: VimSearchPattern | None = None,
+    ) -> None:
         super().__init__(parent)
         self._read_only = read_only
         self._scheme: ColorScheme | None = None
@@ -628,7 +1078,16 @@ class _DiffView(QWidget):
         self.original = _DiffEditor(self.comparison)
         self.original.setAccessibleName(_("Original file contents"))
         self.original.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.current = _DiffEditor(self.comparison)
+        if not read_only and vim_register is not None and vim_pattern is not None:
+            self.current = _VimDiffEditor(
+                self.comparison,
+                vim_register,
+                vim_pattern,
+                diff_command=self._run_vim_diff_command,
+                ex_command=self._run_vim_ex_command,
+            )
+        else:
+            self.current = _DiffEditor(self.comparison)
         self.current.setAccessibleName(_("Current file contents"))
         self.current.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.original_heading = QLabel(_("Original"), self.comparison)
@@ -654,6 +1113,11 @@ class _DiffView(QWidget):
         self._original_text: str | None = None
         self._saved_marks: tuple[Sequence[int], Sequence[int]] = ((), ())
         self._saved_spacers: Spacers = (0, 0, {})
+        self._saved_hunks: DraftHunks = ()
+        self._draft_hunks: DraftHunks | None = None
+        self._pending_vim_commands: tuple[QTextCursor, list[tuple[str, int]]] | None = (
+            None
+        )
         self._draft_job: Future[DraftHunks] | None = None
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
@@ -680,6 +1144,8 @@ class _DiffView(QWidget):
         sides.addWidget(self._comparison_message, 0, 0, 1, 3)
         sides.addWidget(self._action_gutter, 2, 1)
         sides.setRowStretch(2, 1)
+        if isinstance(self.current, _VimDiffEditor):
+            sides.addWidget(self.current.vim_bar, 3, 2)
 
         self._pages = QStackedWidget(self)
         for page in (self.status, self._image_preview, self.snapshot, self.comparison):
@@ -721,10 +1187,10 @@ class _DiffView(QWidget):
         page = self._pages.currentWidget()
         return self.current if page is self.comparison else page
 
-    def focused_text_view(self) -> QTextEdit | None:
+    def focused_text_view(self) -> QTextEdit | QLineEdit | None:
         """Return the visible text view for Spyder's Edit actions."""
         focused = self.focusWidget()
-        if isinstance(focused, _DiffEditor) and focused.isVisibleTo(self):
+        if isinstance(focused, (_DiffEditor, QLineEdit)) and focused.isVisibleTo(self):
             return focused
         default = self.get_focus_widget()
         return default if isinstance(default, _DiffEditor) else None
@@ -873,12 +1339,101 @@ class _DiffView(QWidget):
             self._saved_spacers = _alignment_spacers(original_positions, row_count)
             self._saved_marks = original_marks, current_marks
             self.original.set_spacers(*self._saved_spacers)
+            if isinstance(self.current, _VimDiffEditor):
+                self._saved_hunks = self._comparison_change_ranges(rows)
         self._edit_available = True
         self._update_edit_actions()
+
+    @staticmethod
+    def _comparison_change_ranges(rows: Sequence[DiffRow]) -> DraftHunks:
+        # Vim moves between contiguous changes, even when Git puts them in one
+        # hunk together with unchanged context for staging or reverting.
+        original = current = 0
+        ranges = []
+        for changed, lines in groupby(rows, key=lambda row: row.hunk_index is not None):
+            old_count = new_count = 0
+            for line in lines:
+                old_count += line.original_number is not None
+                new_count += line.current_number is not None
+            if changed:
+                ranges.append((original, old_count, current, new_count))
+            original += old_count
+            current += new_count
+        return tuple(ranges)
+
+    def _run_vim_diff_command(self, command: str, count: int) -> None:
+        editor = self.current
+        if (
+            not isinstance(editor, _VimDiffEditor)
+            or not editor.can_run_diff_command
+            or self._original_text is None
+        ):
+            return
+        cursor = editor.textCursor()
+        hunks = self._draft_hunks if self.has_unsaved_edit else self._saved_hunks
+        if hunks is None:
+            pending = self._pending_vim_commands
+            if pending is None or pending[0] != cursor:
+                pending = self._pending_vim_commands = cursor, []
+            pending[1].append((command, count))
+            if self._draft_job is None:
+                self._draft_timer.stop()
+                self._compare_draft()
+            return
+
+        row = cursor.blockNumber()
+        last = editor.document().lastBlock()
+        last_row = max(0, last.blockNumber() - (last.length() == 1))
+        if command == "do":
+            self._obtain_vim_diff(editor, hunks, min(row, last_row), last_row)
+            return
+
+        # A deletion has no editable line of its own. Use the line below it,
+        # or the last file line for a deletion at EOF.
+        starts = list(dict.fromkeys(min(start, last_row) for _, _, start, _ in hunks))
+        if command == "[c":
+            first = bisect_left(starts, row) - 1
+            if first < 0:
+                return
+            target = starts[max(0, first - count + 1)]
+        else:
+            first = bisect_right(starts, row)
+            if first == len(starts):
+                return
+            target = starts[min(len(starts) - 1, first + count - 1)]
+        editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(target)))
+
+    def _obtain_vim_diff(
+        self, editor: _VimDiffEditor, hunks: DraftHunks, row: int, last_row: int
+    ) -> None:
+        target = None
+        for hunk in hunks:
+            _, _, start, size = hunk
+            if start <= row < start + max(1, size):
+                target = hunk
+                break
+            if size and start + size == row:
+                target = hunk
+            elif start > row:
+                if target is None and size == 0 and row == last_row == start - 1:
+                    target = hunk
+                break
+        if target is None:
+            return
+        original, size, start, count = target
+        assert self._original_text is not None
+        lines = self._original_text.split("\n")
+        end = original + size
+        text = "\n".join(lines[original:end])
+        if size and end < len(lines):
+            text += "\n"
+        editor.obtain_diff(start, start + count, text)
 
     def _cancel_draft_diff(self) -> None:
         self._draft_timer.stop()
         self._draft_poll.stop()
+        self._draft_hunks = None
+        self._pending_vim_commands = None
         if self._draft_job is not None:
             self._draft_job.cancel()
             self._draft_job = None
@@ -901,6 +1456,7 @@ class _DiffView(QWidget):
             return
         self._draft_job = None
         self._draft_poll.stop()
+        pending, self._pending_vim_commands = self._pending_vim_commands, None
         try:
             hunks = future.result()
         except (GitError, OSError, UnicodeError) as error:
@@ -908,6 +1464,7 @@ class _DiffView(QWidget):
                 _("Could not update the draft diff: {error}").format(error=error)
             )
             return
+        self._draft_hunks = hunks
         self._set_comparison_message(self._saved_message)
         self.original.set_change_ranges(
             [(old, old + count) for old, count, _, _ in hunks if count]
@@ -916,6 +1473,13 @@ class _DiffView(QWidget):
             [(new, new + count) for _, _, new, count in hunks if count]
         )
         self._align_draft(hunks)
+        if (
+            pending is not None
+            and self.current.hasFocus()
+            and self.current.textCursor() == pending[0]
+        ):
+            for command, count in pending[1]:
+                self._run_vim_diff_command(command, count)
 
     def _align_draft(self, hunks: DraftHunks) -> None:
         # Use the editable document's actual gaps. Edits and undo can move those
@@ -1053,6 +1617,7 @@ class _DiffView(QWidget):
         self._original_text = None
         self._saved_marks = (), ()
         self._saved_spacers = 0, 0, {}
+        self._saved_hunks = ()
         self._cancel_draft_diff()
         self.set_edit_error("")
         self._update_edit_actions()
@@ -1090,10 +1655,31 @@ class _DiffView(QWidget):
         self._position_actions()
         self.sig_can_save_edit.emit(can_save)
 
-    def save_edit(self) -> None:
+    def save_edit(self, *, close_after_save: bool = False) -> None:
         """Request a save for the current working file draft."""
         if self.can_save_edit:
-            self.sig_save_edit.emit(self.current.raw_text())
+            signal = (
+                self.sig_save_and_close_edit if close_after_save else self.sig_save_edit
+            )
+            signal.emit(self.current.raw_text())
+
+    def _run_vim_ex_command(self, command: str) -> str:
+        """Run a file command for this tab and return any Vim status message."""
+        if command in {"q", "quit", "q!", "quit!"}:
+            if self.has_unsaved_edit and not command.endswith("!"):
+                return _("Unsaved changes. Use :wq to save or :q! to discard.")
+            self.sig_close_edit.emit()
+        elif command in {"w", "write", "wq", "x", "exit"}:
+            close_after_save = command in {"wq", "x", "exit"}
+            if self.has_unsaved_edit:
+                if not self.can_save_edit:
+                    return _("Cannot save while another operation is in progress.")
+                self.save_edit(close_after_save=close_after_save)
+            elif close_after_save:
+                self.sig_close_edit.emit()
+        else:
+            return _("Unknown Vim command: :{}").format(command)
+        return ""
 
     def _set_comparison_headings(
         self,
@@ -1235,6 +1821,9 @@ class SourceDiffWidget(PluginMainWidget):
     ) -> None:
         super().__init__(name, plugin, parent)
         self._scheme: ColorScheme | None = None
+        self._vim_register: VimRegister | None = None
+        self._vim_pattern: VimSearchPattern | None = None
+        self._active_vim_editor: _VimDiffEditor | None = None
         self.tabs = BaseTabs(self)
         self.tabs.setAccessibleName(_("Open file diffs"))
         self.tabs.set_close_function(self._close_tab)
@@ -1264,7 +1853,7 @@ class SourceDiffWidget(PluginMainWidget):
         view = self.current_view
         return view.get_focus_widget() if view is not None else self
 
-    def focused_text_view(self) -> QTextEdit | None:
+    def focused_text_view(self) -> QTextEdit | QLineEdit | None:
         view = self.current_view
         return view.focused_text_view() if view is not None else None
 
@@ -1276,6 +1865,14 @@ class SourceDiffWidget(PluginMainWidget):
             view = cast(_DiffView, self.tabs.widget(index))
             view.set_color_scheme(scheme)
 
+    def set_vim_enabled(self, enabled: bool) -> None:
+        """Set whether new working-tree editors use Vim keys."""
+        if enabled and self._vim_register is None:
+            self._vim_register = VimRegister()
+            self._vim_pattern = VimSearchPattern()
+        elif not enabled:
+            self._vim_register = self._vim_pattern = None
+
     @property
     def current_view(self) -> _DiffView | None:
         return cast(_DiffView | None, self.tabs.currentWidget())
@@ -1284,7 +1881,12 @@ class SourceDiffWidget(PluginMainWidget):
         self, label: str, tooltip: str, *, read_only: bool = False
     ) -> _DiffView:
         """Create a comparison tab and leave any current tab selected."""
-        view = _DiffView(self.tabs, read_only=read_only)
+        view = _DiffView(
+            self.tabs,
+            read_only=read_only,
+            vim_register=self._vim_register,
+            vim_pattern=self._vim_pattern,
+        )
         view.set_color_scheme(self._scheme)
         label = _single_line(label).replace("&", "&&")
         index = self.tabs.addTab(view, label)
@@ -1333,6 +1935,18 @@ class SourceDiffWidget(PluginMainWidget):
             view.save_edit()
 
     def _update_view_actions(self) -> None:
+        view = self.current_view
+        editor = (
+            view.current
+            if view is not None and isinstance(view.current, _VimDiffEditor)
+            else None
+        )
+        if editor is not self._active_vim_editor:
+            if self._active_vim_editor is not None:
+                self._active_vim_editor.reset_vim_input()
+            self._active_vim_editor = editor
+            if editor is not None:
+                editor.refresh_vim_search()
         has_tabs = self.tabs.count() > 0
         self._empty.setVisible(not has_tabs)
         self.tabs.setVisible(has_tabs)
