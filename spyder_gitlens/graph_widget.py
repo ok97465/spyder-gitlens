@@ -542,10 +542,27 @@ class GraphWidget(PluginMainWidget):
             self.stop_spinner()
         self.update_actions()
 
-    def clear_file_selection(self) -> None:
-        """Clear the selected commit file without changing the current commit."""
+    def select_file(self, change: Change | None) -> None:
+        """Select the file shown in Source Diff without requesting another diff."""
+        current = self.files.currentItem()
+        if current is None and change is None:
+            return
+        if (
+            current is not None
+            and current.isSelected()
+            and current.data(0, Qt.UserRole) == change
+        ):
+            return
+
+        item = None
+        if change is not None:
+            for index in range(self.files.topLevelItemCount()):
+                candidate = self.files.topLevelItem(index)
+                if candidate.data(0, Qt.UserRole) == change:
+                    item = candidate
+                    break
         with QSignalBlocker(self.files):
-            self.files.setCurrentItem(None)
+            self.files.setCurrentItem(item)
 
     def _reveal_head(self) -> None:
         if self._head_item is not None:

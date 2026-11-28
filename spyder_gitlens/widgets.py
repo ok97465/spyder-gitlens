@@ -11,7 +11,7 @@ from functools import partial
 from html import escape
 from itertools import pairwise, zip_longest
 from operator import itemgetter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 # Third party imports
 from qtpy.QtCore import QPoint, QRect, Qt, QTimer, Signal
@@ -26,6 +26,7 @@ from qtpy.QtGui import (
     QTextFormat,
 )
 from qtpy.QtWidgets import (
+    QApplication,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -42,6 +43,7 @@ from spyder.api.translations import _
 from spyder.api.widgets.main_widget import PluginMainWidget
 from spyder.config.manager import CONF
 from spyder.utils.palette import SpyderPalette
+from spyder.widgets.tabs import BaseTabs
 
 # Local imports
 from spyder_gitlens.diff_colors import contrast_ratio, readable_foreground
@@ -1223,30 +1225,30 @@ class _DiffView(QWidget):
 
 
 class SourceDiffWidget(PluginMainWidget):
-    """Keep the working draft available while reviewing a historical diff."""
+    """Keep each open file comparison and its edits in a separate tab."""
 
     sig_can_save_edit = Signal(bool)
-    sig_return_to_draft = Signal()
+    sig_close_view = Signal(object)
 
     def __init__(
         self, name: str, plugin: SpyderPluginV2, parent: QWidget | None = None
     ) -> None:
         super().__init__(name, plugin, parent)
-        self._views = QStackedWidget(self)
-        self.worktree = _DiffView(self._views)
-        self.history = _DiffView(self._views, read_only=True)
-        self._views.addWidget(self.worktree)
-        self._views.addWidget(self.history)
-        self._return_button = QPushButton(_("Back to Working Draft"), self)
-        self._return_button.clicked.connect(self.sig_return_to_draft)
+        self._scheme: ColorScheme | None = None
+        self.tabs = BaseTabs(self)
+        self.tabs.setAccessibleName(_("Open file diffs"))
+        self.tabs.set_close_function(self._close_tab)
+        self._empty = QLabel(_("Select a changed file to view its diff."), self)
+        self._empty.setAlignment(Qt.AlignTop)
+        self._empty.setWordWrap(True)
 
         layout = QVBoxLayout()
-        layout.addWidget(self._return_button, alignment=Qt.AlignRight)
-        layout.addWidget(self._views, 1)
+        layout.addWidget(self._empty, 1)
+        layout.addWidget(self.tabs, 1)
         self.setLayout(layout)
 
-        self.worktree.sig_can_save_edit.connect(self._update_view_actions)
-        self._views.currentChanged.connect(self._update_view_actions)
+        self.tabs.currentChanged.connect(self._update_view_actions)
+        self.tabs.tabBar().tabBarClicked.connect(self._focus_tab)
         self._update_view_actions()
 
     def get_title(self) -> str:
@@ -1259,35 +1261,79 @@ class SourceDiffWidget(PluginMainWidget):
         pass
 
     def get_focus_widget(self) -> QWidget:
-        return self._views.currentWidget().get_focus_widget()
+        view = self.current_view
+        return view.get_focus_widget() if view is not None else self
 
     def focused_text_view(self) -> QTextEdit | None:
-        return self._views.currentWidget().focused_text_view()
+        view = self.current_view
+        return view.focused_text_view() if view is not None else None
 
     def set_color_scheme(self, scheme: ColorScheme | None) -> None:
-        self.worktree.set_color_scheme(scheme)
-        self.history.set_color_scheme(scheme)
+        if self._scheme == scheme:
+            return
+        self._scheme = scheme
+        for index in range(self.tabs.count()):
+            view = cast(_DiffView, self.tabs.widget(index))
+            view.set_color_scheme(scheme)
 
     @property
-    def showing_history(self) -> bool:
-        return self._views.currentWidget() is self.history
+    def current_view(self) -> _DiffView | None:
+        return cast(_DiffView | None, self.tabs.currentWidget())
 
-    def show_worktree(self) -> None:
-        self._views.setCurrentWidget(self.worktree)
+    def add_view(
+        self, label: str, tooltip: str, *, read_only: bool = False
+    ) -> _DiffView:
+        """Create a comparison tab and leave any current tab selected."""
+        view = _DiffView(self.tabs, read_only=read_only)
+        view.set_color_scheme(self._scheme)
+        label = _single_line(label).replace("&", "&&")
+        index = self.tabs.addTab(view, label)
+        self.tabs.setTabToolTip(index, f"<span>{escape(_single_line(tooltip))}</span>")
+        view.sig_can_save_edit.connect(partial(self._update_tab, view, label))
+        return view
 
-    def show_history(self) -> None:
-        self._views.setCurrentWidget(self.history)
+    def remove_view(self, view: _DiffView) -> None:
+        index = self.tabs.indexOf(view)
+        if index != -1:
+            self.tabs.removeTab(index)
+            view.finish_edit()
+            view.deleteLater()
+
+    def _close_tab(self, index: int) -> None:
+        view = self.tabs.widget(index)
+        if view is not None:
+            self.sig_close_view.emit(view)
+
+    def _focus_tab(self, index: int) -> None:
+        # Right and middle presses emit tabBarClicked without selecting a tab.
+        if not QApplication.mouseButtons() & Qt.LeftButton:
+            return
+        view = cast(_DiffView | None, self.tabs.widget(index))
+        if view is not None and (editor := view.focused_text_view()) is not None:
+            editor.setFocus(Qt.MouseFocusReason)
+
+    def _update_tab(self, view: _DiffView, label: str, can_save: bool) -> None:
+        index = self.tabs.indexOf(view)
+        if index == -1:
+            return
+        text = f"{label}*" if view.has_unsaved_edit else label
+        if text != self.tabs.tabText(index):
+            self.tabs.setTabText(index, text)
+        if view is self.current_view:
+            self.sig_can_save_edit.emit(can_save)
 
     @property
     def can_save_edit(self) -> bool:
-        return not self.showing_history and self.worktree.can_save_edit
+        view = self.current_view
+        return view is not None and view.can_save_edit
 
     def save_edit(self) -> None:
-        if self.can_save_edit:
-            self.worktree.save_edit()
+        view = self.current_view
+        if view is not None:
+            view.save_edit()
 
     def _update_view_actions(self) -> None:
-        self._return_button.setVisible(
-            self.showing_history and self.worktree.has_unsaved_edit
-        )
+        has_tabs = self.tabs.count() > 0
+        self._empty.setVisible(not has_tabs)
+        self.tabs.setVisible(has_tabs)
         self.sig_can_save_edit.emit(self.can_save_edit)

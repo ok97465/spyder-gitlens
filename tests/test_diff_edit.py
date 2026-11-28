@@ -46,6 +46,7 @@ class DiffEditTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.pane = SourceDiffWidget(self.id().rsplit(".", 1)[-1], None)
+        self.worktree = self.pane.add_view("sample.py", "sample.py")
         self.addCleanup(self.pane.deleteLater)
         self.addCleanup(self.pane.close)
         self.pane.resize(800, 400)
@@ -82,7 +83,7 @@ class DiffEditTests(unittest.TestCase):
         comparison = worktree_comparison(
             root, "unstaged", read_status(root).unstaged[0]
         )
-        self.pane.worktree.set_diff(
+        self.worktree.set_diff(
             path.name, comparison, path=path.name, worktree_text=working
         )
         self.pane.show()
@@ -93,7 +94,7 @@ class DiffEditTests(unittest.TestCase):
         self.pane._setup()
         self.pane.render_toolbars()
         self.show_worktree_diff("value = 1\n", "value = 2\n")
-        worktree = self.pane.worktree
+        worktree = self.worktree
         worktree.current.moveCursor(QTextCursor.End)
         QTest.keyClicks(worktree.current, "# draft")
 
@@ -104,6 +105,26 @@ class DiffEditTests(unittest.TestCase):
             self.assertTrue(button.isEnabled())
             center = button.mapTo(self.pane, button.rect().center())
             self.assertIs(self.pane.childAt(center), button)
+
+    def test_tab_click_keeps_focus_in_the_selected_view(self) -> None:
+        self.show_worktree_diff("value = 1\n", "value = 2\n")
+        history = self.pane.add_view("history.py", "history.py", read_only=True)
+        history.set_snapshot("history.py", ("value = 0",), path="history.py")
+        self.pane.activateWindow()
+        self.app.processEvents()
+        bar = self.pane.tabs.tabBar()
+
+        QTest.mouseClick(bar, Qt.LeftButton, pos=bar.tabRect(1).center())
+        self.assertIs(self.pane.current_view, history)
+        self.assertIs(self.app.focusWidget(), history.snapshot)
+
+        QTest.mouseClick(bar, Qt.RightButton, pos=bar.tabRect(0).center())
+        self.assertIs(self.pane.current_view, history)
+        self.assertIs(self.app.focusWidget(), history.snapshot)
+
+        QTest.mouseClick(bar, Qt.LeftButton, pos=bar.tabRect(0).center())
+        self.assertIs(self.pane.current_view, self.worktree)
+        self.assertIs(self.app.focusWidget(), self.worktree.current)
 
     def test_current_worktree_pane_edits_and_saves_only_real_file_text(self) -> None:
         root = self.new_repository()
@@ -137,7 +158,7 @@ class DiffEditTests(unittest.TestCase):
         self.assertIsNotNone(worktree_file)
 
         pane = self.pane
-        widget = pane.worktree
+        widget = self.worktree
         widget.set_diff(
             filename, comparison, path=filename, worktree_text=worktree_file.text
         )
@@ -174,8 +195,9 @@ class DiffEditTests(unittest.TestCase):
         self.assertFalse(hunk_actions_available())
         self.assertEqual(path.read_bytes(), working.encode("utf-8"))
 
-        history = pane.history
-        pane.show_history()
+        history = pane.add_view(historical.short_oid, filename, read_only=True)
+        pane.tabs.setCurrentWidget(history)
+        self.assertIs(pane.current_view, history)
         files = {item.code: item for item in commit_files(root, historical)}
         comparison = commit_comparison(root, historical, files["M"])
         history.set_diff(
@@ -211,7 +233,8 @@ class DiffEditTests(unittest.TestCase):
             QTest.keyClicks(history.snapshot, "can't edit")
             self.assertEqual(history.snapshot.toPlainText(), text)
 
-        pane.show_worktree()
+        pane.tabs.setCurrentWidget(widget)
+        self.assertIs(pane.current_view, widget)
         self.assertTrue(widget.current.isVisible())
         visible_working = working.replace("\N{NO-BREAK SPACE}", " ")
         self.assertEqual(widget.current.toPlainText(), visible_working + " + 2")
@@ -226,6 +249,10 @@ class DiffEditTests(unittest.TestCase):
             if button.text() == "Save"
         )
         QTest.mouseClick(save, Qt.LeftButton)
+        self.assertEqual(saved, [working + " + 2"])
+        saved.clear()
+        self.assertTrue(pane.can_save_edit)
+        pane.save_edit()
         self.assertEqual(saved, [working + " + 2"])
 
         index = worktree_comparison(root, "staged", status.staged[0])
@@ -243,7 +270,7 @@ class DiffEditTests(unittest.TestCase):
             DiffRow("    removed = True", None, 2, None, None),
             DiffRow(content, content, 3, 2, None),
         )
-        widget = self.pane.worktree
+        widget = self.worktree
         widget.set_diff(
             filename, DiffComparison(rows, ()), path=filename, worktree_text=text
         )
@@ -270,7 +297,7 @@ class DiffEditTests(unittest.TestCase):
         staged = "first = 1\nsecond = 2\nthird = 3\nfourth = 4\nfifth = 5\n"
         working = staged.replace("third = 3", "third = 30")
         path = self.show_worktree_diff(staged, working)
-        view = self.pane.worktree
+        view = self.worktree
         editor = view.current
         self.assertEqual(marked_rows(editor), {2})
         self.assertEqual(marked_rows(view.original), {2})
@@ -318,7 +345,7 @@ class DiffEditTests(unittest.TestCase):
         original = "first\nsecond\nremoved\nfourth\nfifth\n"
         working = original.replace("removed\n", "")
         path = self.show_worktree_diff(original, working)
-        view = self.pane.worktree
+        view = self.worktree
 
         editor = view.current
         cursor = QTextCursor(editor.document().findBlockByNumber(2))
@@ -350,7 +377,7 @@ class DiffEditTests(unittest.TestCase):
         original = "".join(f"line {line}\n" for line in range(80))
         working = original.replace("line 0", "working", 1)
         self.show_worktree_diff(original, working)
-        view = self.pane.worktree
+        view = self.worktree
         original_scroll = view.original.verticalScrollBar()
         self.assertFalse(original_scroll.isVisible())
 
@@ -381,7 +408,7 @@ class DiffEditTests(unittest.TestCase):
         change = read_status(root).unstaged[0]
         previous_comparison = worktree_comparison(root, "unstaged", change)
 
-        widget = self.pane.worktree
+        widget = self.worktree
         self.pane.show()
         for data, working, linked, has_hunk_actions in (
             (changed, "edited\n", True, True),
